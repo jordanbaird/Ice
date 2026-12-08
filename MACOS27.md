@@ -155,6 +155,8 @@ that app's icons move together in Ice's layout. Assignments are persisted by
 bundle identifier so they survive changes to process-local AX identities after
 a relaunch. The Layout editor temporarily releases hiding while it is open.
 Native physical item order is preserved. System items remain under macOS control.
+The macOS 27 Layout editor works with Accessibility alone and displays application
+icons when screen recording is unavailable.
 
 This is a private API and can change between macOS versions. Notification
 Center may be unavailable while the assertion is active. Turning the option

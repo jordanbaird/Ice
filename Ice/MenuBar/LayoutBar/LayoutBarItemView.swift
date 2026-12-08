@@ -394,13 +394,17 @@ final class LayoutBarItemView: NSView {
         if displayedImage == nil {
             NSColor.labelColor.withAlphaComponent(0.04).setFill()
             NSBezierPath(roundedRect: preview, xRadius: 7, yRadius: 7).fill()
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.alignment = .center
-            ("…" as NSString).draw(in: preview.insetBy(dx: 4, dy: 7), withAttributes: [
-                .font: NSFont.systemFont(ofSize: 13),
-                .foregroundColor: NSColor.secondaryLabelColor,
-                .paragraphStyle: paragraph,
-            ])
+            if let icon = item.sourceApplication?.icon ?? item.owningApplication?.icon {
+                icon.draw(in: CGRect(x: preview.midX - 12, y: preview.midY - 12, width: 24, height: 24))
+            } else {
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.alignment = .center
+                ("…" as NSString).draw(in: preview.insetBy(dx: 4, dy: 7), withAttributes: [
+                    .font: NSFont.systemFont(ofSize: 13),
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                    .paragraphStyle: paragraph,
+                ])
+            }
         }
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center

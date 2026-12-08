@@ -22,6 +22,10 @@ struct MenuBarLayoutSettingsPane: View {
     var body: some View {
         if appState.menuBarManager.isMenuBarHiddenBySystemUserDefaults {
             cannotArrange
+        } else if #available(macOS 27.0, *) {
+            // AX supplies identities and geometry on macOS 27. The item views
+            // already fall back to application icons without screen capture.
+            layoutContent
         } else if !ScreenCapture.cachedCheckPermissions() {
             missingScreenRecordingPermissions
         } else {
@@ -34,7 +38,12 @@ struct MenuBarLayoutSettingsPane: View {
             header
             layoutBars
             if #available(macOS 27.0, *) {
-                Label("Hold ⌘ and drag in the menu bar. Items to the left of Ice are hidden.", systemImage: "command")
+                Label(
+                    appState.settings.advanced.hideAppsWithoutOverflow
+                        ? "Drag an app into Hidden to hide all of its icons. System icons remain managed by macOS."
+                        : "Hold ⌘ and drag in the menu bar. Items to the left of Ice are hidden.",
+                    systemImage: "command"
+                )
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -53,9 +62,11 @@ struct MenuBarLayoutSettingsPane: View {
             )
             guard !Task.isCancelled else { return }
             loadState = .finished
-            await appState.imageCache.updateCacheWithoutChecks(
-                sections: MenuBarSection.Name.allCases
-            )
+            if ScreenCapture.cachedCheckPermissions() {
+                await appState.imageCache.updateCacheWithoutChecks(
+                    sections: MenuBarSection.Name.allCases
+                )
+            }
         }
         .task(id: refreshID) {
             do { try await Task.sleep(for: .seconds(8)) } catch { return }
@@ -75,7 +86,9 @@ struct MenuBarLayoutSettingsPane: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Arrange your menu bar")
                     .font(.system(size: 20, weight: .semibold))
-                Text("Drag items between sections, or change their order. Changes appear in your menu bar.")
+                Text(appState.settings.advanced.hideAppsWithoutOverflow
+                     ? "Drag apps between sections. All menu bar icons from the same app move together."
+                     : "Drag items between sections, or change their order. Changes appear in your menu bar.")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

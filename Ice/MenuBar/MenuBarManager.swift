@@ -53,6 +53,8 @@ final class MenuBarManager: ObservableObject {
     /// macOS 27's assignment-backed menu bar compatibility controller.
     let macOS27Controller = MacOS27MenuBarController()
     private let nativeHiding = MacOS27NativeMenuBarHiding()
+    private let appHiding = MacOS27AppHiding()
+    @Published private(set) var experimentalHidingError: String?
     private var nativeConcealmentTask: Task<Void, Never>?
     private var nativeConcealmentCheckTask: Task<Void, Never>?
 
@@ -95,6 +97,10 @@ final class MenuBarManager: ObservableObject {
     /// Performs the initial setup of the menu bar manager.
     func performSetup(with appState: AppState) {
         self.appState = appState
+        appHiding.onFailure = { [weak self] message in
+            self?.experimentalHidingError = message
+            self?.appState?.settings.advanced.hideAppsWithoutOverflow = false
+        }
         macOS27Controller.onEditingChanged = { [weak self] in
             self?.syncNativeVisibility()
         }
@@ -141,6 +147,35 @@ final class MenuBarManager: ObservableObject {
         } else {
             controlPosition
         }
+
+        macOS27Controller.usesAppHiding = appState.settings.advanced.hideAppsWithoutOverflow
+        if macOS27Controller.usesAppHiding {
+            guard AXHelpers.isProcessTrusted() else {
+                appHiding.release()
+                experimentalHidingError = "Grant Accessibility access to this build of Ice, then relaunch Ice."
+                return
+            }
+            experimentalHidingError = nil
+            cancelNativeConcealment()
+            glyphPhotoPassTask?.cancel()
+            nativeHiding.setHidden(false, section: .hidden, anchorPosition: controlPosition, screen: screen)
+            nativeHiding.setHidden(false, section: .alwaysHidden, anchorPosition: alwaysAnchor, screen: screen)
+            if macOS27Controller.isLayoutEditing {
+                appHiding.release()
+                macOS27Controller.isConcealingItems = false
+            } else {
+                let concealed = (hideHidden ? cache[.hidden] : []) +
+                    (section(withName: .alwaysHidden)?.isEnabled == true &&
+                     section(withName: .alwaysHidden)?.isHidden == true ? cache[.alwaysHidden] : [])
+                let hiddenBundles = Set(concealed.compactMap(macOS27Controller.applicationBundleIdentifier))
+                let knownBundles = Set(macOS27Controller.knownItemsForReordering()
+                    .compactMap { $0.sourceApplication?.bundleIdentifier ?? $0.owningApplication?.bundleIdentifier })
+                appHiding.hideApplications(hiddenBundles, knownBundles: knownBundles)
+                macOS27Controller.isConcealingItems = !hiddenBundles.isEmpty
+            }
+            return
+        }
+        appHiding.release()
 
         if macOS27Controller.isLayoutEditing {
             logNativeVisibilityDecision("showing all items while Layout is editing (reordering: \(macOS27Controller.isReorderInProgress))")
@@ -478,6 +513,15 @@ final class MenuBarManager: ObservableObject {
     /// Configures the internal observers for the manager.
     private func configureCancellables() {
         var c = Set<AnyCancellable>()
+
+        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in self?.appHiding.release() }
+            .store(in: &c)
+
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.syncNativeVisibility() }
+            .store(in: &c)
 
         NSApp.publisher(for: \.currentSystemPresentationOptions)
             .receive(on: DispatchQueue.main)

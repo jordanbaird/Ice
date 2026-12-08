@@ -160,6 +160,7 @@ extension Defaults {
 
         // MARK: Advanced Settings
         case enableAlwaysHiddenSection = "EnableAlwaysHiddenSection"
+        case hideAppsWithoutOverflow = "HideAppsWithoutOverflow"
         case showAllSectionsOnUserDrag = "ShowAllSectionsOnUserDrag"
         case sectionDividerStyle = "SectionDividerStyle"
         case hideApplicationMenus = "HideApplicationMenus"

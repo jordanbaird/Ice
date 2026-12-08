@@ -2430,6 +2430,20 @@ extension MenuBarItemManager {
             throw EventError.cannotComplete
         }
 
+        if #available(macOS 27.0, *), appState.settings.advanced.hideAppsWithoutOverflow {
+            let controller = appState.menuBarManager.macOS27Controller
+            guard controller.applicationBundleIdentifier(for: item) != nil else {
+                throw EventError.itemNotMovable(item)
+            }
+            let section = controller.move(item: item, to: destination, currentCache: itemCache,
+                                          requiredSection: requiredSection)
+            guard controller.assignApplication(of: item, to: section, currentCache: itemCache) else {
+                throw EventError.itemNotMovable(item)
+            }
+            await cacheItemsRegardless()
+            return
+        }
+
         if #available(macOS 27.0, *), coordinateMacOS27Move {
             enqueueMacOS27Move(
                 item: item,
@@ -2628,11 +2642,19 @@ extension MenuBarItemManager {
     /// Moves an item into a section that currently has no other item to use as
     /// a Layout drag destination.
     func move(item: MenuBarItem, toSection section: MenuBarSection.Name) async throws {
-        guard #available(macOS 27.0, *), appState != nil else {
+        guard #available(macOS 27.0, *), let appState else {
             throw EventError.cannotComplete
         }
         guard item.isMovable else {
             throw EventError.itemNotMovable(item)
+        }
+        if appState.settings.advanced.hideAppsWithoutOverflow {
+            let controller = appState.menuBarManager.macOS27Controller
+            guard controller.assignApplication(of: item, to: section, currentCache: itemCache) else {
+                throw EventError.itemNotMovable(item)
+            }
+            await cacheItemsRegardless()
+            return
         }
         enqueueMacOS27Move(item: item, toSection: section)
     }

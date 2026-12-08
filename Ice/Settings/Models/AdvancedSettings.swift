@@ -15,6 +15,9 @@ final class AdvancedSettings: ObservableObject {
     /// is enabled.
     @Published var enableAlwaysHiddenSection = false
 
+    /// Uses a private, per-application visibility assertion on macOS 27.
+    @Published var hideAppsWithoutOverflow = false
+
     /// A Boolean value that indicates whether to show all sections when
     /// the user is dragging items in the menu bar.
     @Published var showAllSectionsOnUserDrag = true
@@ -68,6 +71,7 @@ final class AdvancedSettings: ObservableObject {
     /// Loads the model's initial state.
     private func loadInitialState() {
         Defaults.ifPresent(key: .enableAlwaysHiddenSection, assign: &enableAlwaysHiddenSection)
+        Defaults.ifPresent(key: .hideAppsWithoutOverflow, assign: &hideAppsWithoutOverflow)
         Defaults.ifPresent(key: .showAllSectionsOnUserDrag, assign: &showAllSectionsOnUserDrag)
         Defaults.ifPresent(key: .hideApplicationMenus, assign: &hideApplicationMenus)
         Defaults.ifPresent(key: .enableSecondaryContextMenu, assign: &enableSecondaryContextMenu)
@@ -84,6 +88,15 @@ final class AdvancedSettings: ObservableObject {
     /// Configures the internal observers for the model.
     private func configureCancellables() {
         var c = Set<AnyCancellable>()
+
+        $hideAppsWithoutOverflow
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] enabled in
+                Defaults.set(enabled, forKey: .hideAppsWithoutOverflow)
+                self?.appState?.menuBarManager.syncNativeVisibility()
+            }
+            .store(in: &c)
 
         $enableAlwaysHiddenSection
             .receive(on: DispatchQueue.main)

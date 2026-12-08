@@ -19,6 +19,8 @@ final class MacOS27MenuBarController {
     // v3 discards layouts that included Ice's own visible control item. The Ice
     // button is the permanent toggle and must never be assigned to a section.
     private static let defaultsKey = "MacOS27MenuBarController.layout.v3"
+    private static let applicationSectionsKey = "MacOS27AppHiding.sections"
+    private var applicationSections = [String: MenuBarSection.Name]()
 
     private let logger = Logger(category: "MacOS27MenuBarController")
     private var layout: StoredLayout
@@ -69,8 +71,15 @@ final class MacOS27MenuBarController {
     /// Concealed overflow items can report coincident AX frames. Retain the
     /// saved order until Layout has exposed their real positions again.
     var isConcealingItems = false
+    /// Experimental app hiding uses saved section assignments, independent of
+    /// the status items' positions in the native overflow layout.
+    var usesAppHiding = false
 
     init() {
+        if let data = UserDefaults.standard.data(forKey: Self.applicationSectionsKey),
+           let sections = try? JSONDecoder().decode([String: MenuBarSection.Name].self, from: data) {
+            applicationSections = sections
+        }
         if
             let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
             let stored = try? JSONDecoder().decode(StoredLayout.self, from: data)
@@ -97,7 +106,22 @@ final class MacOS27MenuBarController {
         precondition(Thread.isMainThread)
         migrateTextInputIdentityIfNeeded(in: liveItems)
         seedUnassignedItems(liveItems, using: sourceItems)
+        if usesAppHiding {
+            // Runtime AX identities change after a relaunch. App hiding is
+            // bundle-scoped, so persist and restore that scope independently.
+            let applications = Dictionary(grouping: liveItems, by: applicationBundleIdentifier)
+            for (bundle, items) in applications {
+                guard let bundle else { continue }
+                let assigned = items.compactMap { layout.assignments[$0.tag.persistentIdentifier] }
+                let section = applicationSections[bundle] ??
+                    (assigned.contains(.alwaysHidden) ? .alwaysHidden : assigned.contains(.hidden) ? .hidden : .visible)
+                applicationSections[bundle] = section
+                for item in items { layout.assignments[item.tag.persistentIdentifier] = section }
+            }
+            persistApplicationSections()
+        }
         if
+            !usesAppHiding,
             !isReorderInProgress,
             let iceItem = sourceItems.first(matching: .visibleControlItem)
         {
@@ -199,7 +223,7 @@ final class MacOS27MenuBarController {
             }
             let sectionItems: [MenuBarItem]
 
-            if sectionsWithPendingMove.contains(section) {
+            if usesAppHiding || sectionsWithPendingMove.contains(section) {
                 let savedIndices = Dictionary(
                     uniqueKeysWithValues: savedOrder.enumerated().map { ($0.element, $0.offset) }
                 )
@@ -380,6 +404,36 @@ final class MacOS27MenuBarController {
     func completePendingMove() {
         sectionsWithPendingMove.removeAll()
         pendingPhysicalOrders.removeAll()
+    }
+
+    /// System extras and Ice's own toggle must remain available. The private
+    /// interface operates per application, so move every sibling together.
+    func applicationBundleIdentifier(for item: MenuBarItem) -> String? {
+        guard let bundle = bundleIdentifier(for: item),
+              bundle != Constants.bundleIdentifier, !bundle.hasPrefix("com.apple.")
+        else { return nil }
+        return bundle
+    }
+
+    func assignApplication(of item: MenuBarItem, to section: MenuBarSection.Name,
+                           currentCache: MenuBarItemManager.ItemCache) -> Bool {
+        guard let bundle = applicationBundleIdentifier(for: item) else { return false }
+        applicationSections[bundle] = section
+        persistApplicationSections()
+        let siblings = knownItemsForReordering().filter { applicationBundleIdentifier(for: $0) == bundle }
+        for sibling in siblings {
+            move(item: sibling, to: section, currentCache: currentCache)
+        }
+        completePendingMove()
+        return true
+    }
+
+    private func persistApplicationSections() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        guard let data = try? encoder.encode(applicationSections),
+              UserDefaults.standard.data(forKey: Self.applicationSectionsKey) != data else { return }
+        UserDefaults.standard.set(data, forKey: Self.applicationSectionsKey)
     }
 
     /// Returns true only after one complete live AX snapshot contains every

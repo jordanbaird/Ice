@@ -138,7 +138,38 @@ xcrun swiftc -O Ice/MenuBar/MenuBarItems/MacOS27NativeBoundary.swift \
   Tests/NativeMenuBarBoundaryTests.swift -o /tmp/ice-boundary-tests && /tmp/ice-boundary-tests
 xcrun swiftc -O Ice/MenuBar/LayoutBar/MenuBarGlyphImage.swift \
   Tests/MenuBarGlyphImageTests.swift -o /tmp/ice-glyph-image-tests && /tmp/ice-glyph-image-tests
+xcrun swiftc -O Ice/MenuBar/MenuBarItems/MacOS27HostedGeometry.swift \
+  Tests/MacOS27HostedGeometryTests.swift -o /tmp/ice-hosted-geometry-tests && /tmp/ice-hosted-geometry-tests
 ```
+
+## Experimental hiding without native overflow
+
+Advanced settings includes **Hide apps without system overflow (experimental)**,
+disabled by default. It uses the private `MenuBarClientCore` assessment-mode
+visibility assertion to remove hidden applications from the native menu bar.
+This prevents those hidden apps from creating a system `«` overflow group.
+Visible items can still overflow when they exceed the available menu bar space.
+
+In this mode, Layout edits assign an entire application to a section. All of
+that app's icons move together in Ice's layout. Assignments are persisted by
+bundle identifier so they survive changes to process-local AX identities after
+a relaunch. The Layout editor temporarily releases hiding while it is open.
+Native physical item order is preserved. System items remain under macOS control.
+
+This is a private API and can change between macOS versions. Notification
+Center may be unavailable while the assertion is active. Turning the option
+off, revealing every section, or quitting Ice releases the assertion. A failed
+or timed-out activation releases it and disables the experimental setting with
+an error message. New application launches refresh the allow-list.
+
+Run Ice from `/Applications` when using this mode. A second installed copy with
+the same bundle identifier can confuse MenuBarAgent's application resolution.
+Locally signed builds need their own Accessibility approval.
+
+The private API selectors and their argument shapes are documented by the
+[Hidden Bar](https://github.com/dwarvesf/hidden) and
+[Stash](https://github.com/brentc22/stash) projects. This implementation adds
+generation checks, cancellation, and a timeout around Ice's section lifecycle.
 
 ## Attribution
 

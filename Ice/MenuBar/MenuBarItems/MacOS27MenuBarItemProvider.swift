@@ -57,7 +57,7 @@ enum MacOS27MenuBarItemProvider {
                 return [] // Distinct hosted variants are not a settled pair.
             }
         }
-        return assemble(items)
+        return applyingAgentGeometry(to: assemble(items), rawItems: items)
     }
 
     /// Performs an accessibility action on an item's element, which works
@@ -241,6 +241,15 @@ enum MacOS27MenuBarItemProvider {
         var framesByOwner = [pid_t: [CGRect]]()
         /// Frames of MenuBarAgent's overflow buttons.
         var overflowFrames = [CGRect]()
+        /// Preserve the actual hosted element identity. An owner's AX order can
+        /// differ from its container order after native overflow has reflowed.
+        var hostedItems = [HostedItem]()
+    }
+
+    struct HostedItem {
+        let owner: pid_t
+        let frame: CGRect
+        let element: UIElement
     }
 
     static func agentGeometry() -> AgentGeometry {
@@ -260,11 +269,12 @@ enum MacOS27MenuBarItemProvider {
                         continue
                     }
                     // The container nests the owning app's own element.
-                    let owner = AXHelpers.children(for: child)
-                        .compactMap { AXHelpers.pid(for: $0) }
-                        .first { $0 != agent.processIdentifier } ?? childPID
+                    let hosted = AXHelpers.children(for: child)
+                        .first { AXHelpers.pid(for: $0) != agent.processIdentifier }
+                    let owner = hosted.flatMap { AXHelpers.pid(for: $0) } ?? childPID
                     guard let owner else { continue }
                     geometry.framesByOwner[owner, default: []].append(frame)
+                    geometry.hostedItems.append(HostedItem(owner: owner, frame: frame, element: hosted ?? child))
                 }
             }
         }
@@ -276,20 +286,30 @@ enum MacOS27MenuBarItemProvider {
 
     /// Replaces each item's frame with the one MenuBarAgent drew it at, and
     /// marks the items it isn't drawing at all.
-    private static func applyingAgentGeometry(to items: [MenuBarItem]) -> [MenuBarItem] {
+    private static func applyingAgentGeometry(to items: [MenuBarItem], rawItems: [RawItem]) -> [MenuBarItem] {
         let geometry = agentGeometry()
         guard !geometry.framesByOwner.isEmpty else { return items }
 
-        // Match an owner's items to its containers left to right.
-        var nextIndexByOwner = [pid_t: Int]()
         var frameByTag = [MenuBarItemTag: CGRect]()
-        for item in items.sorted(by: { $0.bounds.minX < $1.bounds.minX }) {
+        for item in items {
             let owner = item.sourcePID ?? item.ownerPID
-            guard let frames = geometry.framesByOwner[owner] else { continue }
-            let index = nextIndexByOwner[owner, default: 0]
-            guard frames.indices.contains(index) else { continue }
-            nextIndexByOwner[owner] = index + 1
-            frameByTag[item.tag] = frames[index]
+            let candidates = geometry.hostedItems.filter { $0.owner == owner }
+            let raw = rawItems.filter {
+                $0.ownerPID == owner && $0.namespace == item.tag.namespace && $0.identityTitle == item.tag.title
+            }.sorted { $0.bounds.minX < $1.bounds.minX }
+            guard raw.indices.contains(item.tag.instanceIndex) else { continue }
+            let element = raw[item.tag.instanceIndex].element
+            frameByTag[item.tag] = MacOS27HostedGeometry.frame(
+                for: element,
+                ownerItemCount: items.count(where: { ($0.sourcePID ?? $0.ownerPID) == owner }),
+                containers: candidates.map { (element: $0.element, frame: $0.frame) }
+            ) { element, hosted in
+                if CFEqual(hosted.element, element.element) { return true }
+                // Some AppKit presentation variants have different AX tokens,
+                // but retain a stable identifier within the same owner.
+                guard let identifier = AXHelpers.identifier(for: element), !identifier.isEmpty else { return false }
+                return AXHelpers.identifier(for: hosted) == identifier
+            }
         }
         let allFrames = Array(frameByTag.values)
 
@@ -349,7 +369,7 @@ enum MacOS27MenuBarItemProvider {
         }
 
         let assembled = assemble(rawItems)
-        return AXHelpers.performOnMain { applyingAgentGeometry(to: assembled) }
+        return AXHelpers.performOnMain { applyingAgentGeometry(to: assembled, rawItems: rawItems) }
     }
 
     /// A grace-period expiry is not enough to remove a retained tile: confirm

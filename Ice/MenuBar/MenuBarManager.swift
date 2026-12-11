@@ -50,6 +50,39 @@ final class MenuBarManager: ObservableObject {
     /// appearance editor interface
     let appearanceEditorPanel = MenuBarAppearanceEditorPanel()
 
+    /// macOS 27's assignment-backed menu bar compatibility controller.
+    let macOS27Controller = MacOS27MenuBarController()
+    private let nativeHiding = MacOS27NativeMenuBarHiding()
+    private let appHiding = MacOS27AppHiding()
+    @Published private(set) var experimentalHidingError: String?
+    private var nativeConcealmentTask: Task<Void, Never>?
+    private var nativeConcealmentCheckTask: Task<Void, Never>?
+
+    /// The off-main-thread menu bar color sample.
+    private var averageColorTask: Task<Void, Never>?
+
+    /// The one-per-launch pass that photographs concealed items.
+    private var glyphPhotoPassTask: Task<Void, Never>?
+    private var hasRunGlyphPhotoPass = false
+    private var lastNativeVisibilityDecision: String?
+    /// The time of the last change to which items the spacers conceal.
+    private var lastNativeConcealmentChange: ContinuousClock.Instant?
+    private var deferredNativeVisibilityTask: Task<Void, Never>?
+    /// The minimum time between concealment changes, long enough for
+    /// MenuBarAgent's overflow animation to finish.
+    private static let nativeConcealmentChangeInterval = Duration.milliseconds(400)
+    private var nativeVisibilityGeneration: UInt64 = 0
+    private var nativeDragVisibility = MacOS27NativeDragVisibilityState()
+    /// The time of the user's most recent explicit section toggle. Ice only
+    /// sends a native drag to align its boundary shortly after one.
+    private var lastUserToggleTimestamp: ContinuousClock.Instant?
+    /// Whether an automatic hide couldn't align Ice's boundary without a drag.
+    private var needsUserActionToAlignBoundary = false
+    /// The number of active temporary reveals of items concealed for the Ice Bar.
+    private var iceBarRevealDepth = 0
+    /// Only the owner being photographed is revealed in app-hiding mode.
+    private var imageCaptureBundle: String?
+
     /// The managed sections in the menu bar.
     let sections = [
         MenuBarSection(name: .visible),
@@ -66,6 +99,13 @@ final class MenuBarManager: ObservableObject {
     /// Performs the initial setup of the menu bar manager.
     func performSetup(with appState: AppState) {
         self.appState = appState
+        appHiding.onFailure = { [weak self] message in
+            self?.experimentalHidingError = message
+            self?.appState?.settings.advanced.hideAppsWithoutOverflow = false
+        }
+        macOS27Controller.onEditingChanged = { [weak self] in
+            self?.syncNativeVisibility()
+        }
         configureCancellables()
         iceBarPanel.performSetup(with: appState)
         searchPanel.performSetup(with: appState)
@@ -73,11 +113,443 @@ final class MenuBarManager: ObservableObject {
         for section in sections {
             section.performSetup(with: appState)
         }
+        if #available(macOS 27.0, *) {
+            nativeHiding.prepare(section: .hidden, anchorPosition: controlItem(withName: .visible)?.preferredPosition ?? 0)
+        }
+    }
+
+    /// Applies only Ice-owned spacer state. Other status items receive native input.
+    func syncNativeVisibility() {
+        guard #available(macOS 27.0, *), let appState else { return }
+        guard nativeDragVisibility.shouldApplyVisibilityUpdate() else {
+            logNativeVisibilityDecision("deferred until a native drag ends")
+            return
+        }
+        guard let screen = controlItem(withName: .visible)?.screen ?? NSScreen.main else {
+            logNativeVisibilityDecision("no screen for Ice's button")
+            return
+        }
+        let cache = appState.itemManager.itemCache
+        let controlPosition = controlItem(withName: .visible)?.preferredPosition ?? 0
+        // Physical position, not the previous cache's membership, determines
+        // what gets hidden. The first item can have just been dragged left.
+        // With the Ice Bar, hidden items stay concealed in the menu bar while
+        // the bar displays them, except while one is being clicked.
+        let usesIceBar = appState.settings.general.useIceBar
+        let hideHidden = usesIceBar
+            ? iceBarRevealDepth == 0
+            : section(withName: .hidden)?.isHidden == true
+        let hideAlwaysHidden = !usesIceBar && !hideHidden && !cache[.alwaysHidden].isEmpty &&
+            section(withName: .alwaysHidden)?.isEnabled == true &&
+            section(withName: .alwaysHidden)?.isHidden == true
+        let iceBounds = macOS27Controller.knownItemsForReordering()
+            .first(matching: .visibleControlItem)?.bounds
+        let alwaysAnchor = if let leftmostHidden = cache[.hidden].first, let iceBounds {
+            controlPosition + max(0, iceBounds.minX - leftmostHidden.bounds.minX)
+        } else {
+            controlPosition
+        }
+
+        macOS27Controller.usesAppHiding = appState.settings.advanced.hideAppsWithoutOverflow
+        if macOS27Controller.usesAppHiding {
+            guard AXHelpers.isProcessTrusted() else {
+                appHiding.release()
+                experimentalHidingError = "Grant Accessibility access to this build of Ice, then relaunch Ice."
+                return
+            }
+            experimentalHidingError = nil
+            cancelNativeConcealment()
+            glyphPhotoPassTask?.cancel()
+            nativeHiding.setHidden(false, section: .hidden, anchorPosition: controlPosition, screen: screen)
+            nativeHiding.setHidden(false, section: .alwaysHidden, anchorPosition: alwaysAnchor, screen: screen)
+            if macOS27Controller.isLayoutEditing {
+                appHiding.release()
+                macOS27Controller.isConcealingItems = false
+            } else {
+                let concealed = (hideHidden ? cache[.hidden] : []) +
+                    (section(withName: .alwaysHidden)?.isEnabled == true &&
+                     section(withName: .alwaysHidden)?.isHidden == true ? cache[.alwaysHidden] : [])
+                let concealedBundles = Set(concealed.compactMap(macOS27Controller.applicationBundleIdentifier))
+                let hiddenBundles = concealedBundles.subtracting(imageCaptureBundle.map { [$0] } ?? [])
+                let knownBundles = Set(macOS27Controller.knownItemsForReordering()
+                    .compactMap { $0.sourceApplication?.bundleIdentifier ?? $0.owningApplication?.bundleIdentifier })
+                appHiding.hideApplications(hiddenBundles, knownBundles: knownBundles)
+                // Keep concealed snapshots and assignments during photo reflow.
+                macOS27Controller.isConcealingItems = !concealedBundles.isEmpty
+            }
+            return
+        }
+        appHiding.release()
+
+        if macOS27Controller.isLayoutEditing {
+            logNativeVisibilityDecision("showing all items while Layout is editing (reordering: \(macOS27Controller.isReorderInProgress))")
+            cancelNativeConcealment()
+            if macOS27Controller.isReorderInProgress {
+                nativeHiding.showForLayout(
+                    anchorPosition: controlPosition,
+                    alwaysHiddenAnchor: section(withName: .alwaysHidden)?.isEnabled == true ? alwaysAnchor : nil
+                )
+            } else {
+                nativeHiding.setHidden(false, section: .hidden, anchorPosition: controlPosition, screen: screen)
+                nativeHiding.setHidden(false, section: .alwaysHidden, anchorPosition: alwaysAnchor, screen: screen)
+            }
+            macOS27Controller.isConcealingItems = false
+            return
+        }
+
+        // Coalesce rapid toggles. MenuBarAgent animates every overflow change,
+        // and starting another one mid-animation leaves items flashing. The
+        // control item's state still updates immediately; the latest requested
+        // state is applied once the previous change has finished animating.
+        let changesConcealment = hideHidden != nativeHiding.isConcealing(.hidden) ||
+            hideAlwaysHidden != nativeHiding.isConcealing(.alwaysHidden)
+        if changesConcealment, let lastChange = lastNativeConcealmentChange {
+            let elapsed = lastChange.duration(to: .now)
+            if elapsed < Self.nativeConcealmentChangeInterval {
+                logNativeVisibilityDecision("waiting for the previous change to finish animating")
+                scheduleDeferredNativeVisibilitySync(after: Self.nativeConcealmentChangeInterval - elapsed)
+                return
+            }
+        }
+
+        if hideHidden, !nativeHiding.isConcealing(.hidden) {
+            guard nativeConcealmentTask == nil else {
+                logNativeVisibilityDecision("hide already in progress")
+                return
+            }
+            let generation = nativeVisibilityGeneration
+            let isUserInitiated = lastUserToggleTimestamp.map { $0.duration(to: .now) < .seconds(3) } ?? false
+            // After an automatic attempt couldn't align the boundary without a
+            // drag, wait for the user instead of republishing the handle on
+            // every cache refresh.
+            guard isUserInitiated || !needsUserActionToAlignBoundary else {
+                logNativeVisibilityDecision("waiting for a user action to align Ice's boundary")
+                return
+            }
+            nativeHiding.prepareForHiding(anchorPosition: controlPosition)
+            logNativeVisibilityDecision("hiding: checking Ice's boundary (user initiated: \(isUserInitiated))")
+            nativeConcealmentTask = Task { [weak self] in
+                guard let self else { return }
+                // No mouse monitor: only an explicit request to hide reaches
+                // this check. Moving our blank boundary leaves every other
+                // app's native input and the user's new order untouched.
+                let aligned = await appState.itemManager.alignNativeHidingBoundary(
+                    updatingCache: true,
+                    displayID: screen.displayID,
+                    allowingDrag: isUserInitiated
+                )
+                guard !Task.isCancelled, generation == nativeVisibilityGeneration else {
+                    logNativeVisibilityDecision("hide cancelled by a newer request")
+                    return
+                }
+                nativeConcealmentTask = nil
+                guard aligned else {
+                    logger.error("Keeping items expanded because Ice's boundary could not be verified")
+                    needsUserActionToAlignBoundary = !isUserInitiated
+                    // The failed attempt published a narrow drag handle. A
+                    // logical state reset alone leaves that empty native slot
+                    // behind; withdraw both handles before reporting expanded.
+                    nativeHiding.setHidden(false, section: .hidden, anchorPosition: controlPosition, screen: screen)
+                    nativeHiding.setHidden(false, section: .alwaysHidden, anchorPosition: alwaysAnchor, screen: screen)
+                    macOS27Controller.isConcealingItems = false
+                    for section in sections { section.controlItem.state = .showSection }
+                    return
+                }
+                needsUserActionToAlignBoundary = false
+                if usesIceBar {
+                    // Concealed items aren't drawn, so the Ice Bar can only show
+                    // images captured while they're still in the menu bar.
+                    await appState.imageCache.captureMacOS27Images(for: .hidden, onlyIfMissing: true)
+                    guard !Task.isCancelled, generation == nativeVisibilityGeneration else { return }
+                }
+                nativeHiding.setHidden(false, section: .alwaysHidden, anchorPosition: alwaysAnchor, screen: screen)
+                nativeHiding.setHidden(
+                    true,
+                    section: .hidden,
+                    anchorPosition: controlPosition,
+                    screen: screen,
+                    controlFrame: currentIceButtonFrame()
+                )
+                lastNativeConcealmentChange = .now
+                macOS27Controller.isConcealingItems = true
+                logNativeVisibilityDecision("hidden: \(nativeHiding.debugDescription(for: .hidden))")
+                scheduleNativeConcealmentCheck(screen: screen)
+                scheduleGlyphPhotoPass(screen: screen)
+            }
+            return
+        }
+
+        if !hideHidden { cancelNativeConcealment() }
+        let wasConcealing = nativeHiding.isConcealing(.hidden) || nativeHiding.isConcealing(.alwaysHidden)
+        nativeHiding.setHidden(hideAlwaysHidden, section: .alwaysHidden, anchorPosition: alwaysAnchor, screen: screen)
+        // Keep an already-concealing spacer at its current length. Resizing it
+        // after Ice's button moves makes the whole bar reflow again.
+        nativeHiding.setHidden(hideHidden, section: .hidden, anchorPosition: controlPosition, screen: screen)
+        if changesConcealment {
+            lastNativeConcealmentChange = .now
+        }
+        macOS27Controller.isConcealingItems = hideHidden || hideAlwaysHidden
+        logNativeVisibilityDecision(
+            "applied: hidden=\(hideHidden), alwaysHidden=\(hideAlwaysHidden), " +
+            "\(nativeHiding.debugDescription(for: .hidden)), always \(nativeHiding.debugDescription(for: .alwaysHidden))"
+        )
+        if macOS27Controller.isConcealingItems, !wasConcealing {
+            scheduleNativeConcealmentCheck(screen: screen)
+        }
+    }
+
+    /// Photographs concealed items that have no picture yet.
+    ///
+    /// A crowded menu bar leaves macOS no room to draw the hidden items even
+    /// when Ice reveals them, so they can never be photographed all at once.
+    /// The spacer is given back a little at a time instead: macOS draws the
+    /// next few items, they're photographed and saved to disk, and the spacer
+    /// is restored. It runs once per launch, and only for items whose picture
+    /// is missing.
+    @available(macOS 27.0, *)
+    private func scheduleGlyphPhotoPass(screen: NSScreen) {
+        guard !hasRunGlyphPhotoPass, appState?.settings.general.useIceBar == true else {
+            return
+        }
+        hasRunGlyphPhotoPass = true
+        glyphPhotoPassTask?.cancel()
+        glyphPhotoPassTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            await self?.runGlyphPhotoPass(screen: screen)
+        }
+    }
+
+    @available(macOS 27.0, *)
+    private func runGlyphPhotoPass(screen: NSScreen) async {
+        guard
+            let appState,
+            ScreenCapture.cachedCheckPermissions(),
+            !appState.navigationState.isIceBarPresented,
+            !appState.navigationState.isSettingsPresented,
+            nativeHiding.isConcealing(.hidden),
+            let fullLength = nativeHiding.spacerLength(for: .hidden)
+        else {
+            return
+        }
+        let controlPosition = controlItem(withName: .visible)?.preferredPosition ?? 0
+
+        func itemsNeedingPictures() -> [MenuBarItem] {
+            let items = appState.itemManager.itemCache.managedItems
+            return appState.itemManager.itemCache.managedItems(for: .hidden).filter { item in
+                guard MacOS27SavedItemImages.allowsPhoto(item) else { return false }
+                guard appState.imageCache.images[item.tag] == nil else { return false }
+                let key = MacOS27SavedItemImages.key(for: item, among: items)
+                return MacOS27SavedItemImages.image(forKey: key) == nil
+            }
+        }
+
+        guard !itemsNeedingPictures().isEmpty else {
+            return
+        }
+        logger.notice("Photographing \(itemsNeedingPictures().count, privacy: .public) concealed items")
+
+        var length = fullLength
+        let step: CGFloat = 60
+        var stepsWithoutProgress = 0
+        var remainingBefore = itemsNeedingPictures().count
+        while length > 1, !Task.isCancelled {
+            // The last step gives back the spacer's own width too: macOS keeps
+            // the whole group in its overflow unless every item fits.
+            length = max(1, length - step)
+            nativeHiding.setConcealingLength(length, section: .hidden, anchorPosition: controlPosition)
+            do { try await Task.sleep(for: .milliseconds(650)) } catch { break }
+            if MacOS27GlyphDebug.isEnabled, length <= 180 {
+                MacOS27MenuBarItemProvider.dumpMenuBarAgentTree()
+            }
+            if MacOS27GlyphDebug.isEnabled {
+                let own = MacOS27MenuBarItemProvider.ownMenuBarItems()
+                    .map { "\($0.tag.title)=\($0.bounds.debugDescription)" }
+                    .joined(separator: " ")
+                MacOS27GlyphDebug.log("Pass step: spacer=\(length) own: \(own) overflow: \(MacOS27MenuBarItemProvider.overflowControlFrames)")
+            }
+            await appState.imageCache.captureMacOS27Images(for: .hidden, onlyIfMissing: true)
+            let remaining = itemsNeedingPictures().count
+            if remaining == 0 || appState.navigationState.isIceBarPresented {
+                break
+            }
+            // A full menu bar leaves macOS no room no matter how much space
+            // the spacer gives back. Stop shuffling the bar for nothing.
+            stepsWithoutProgress = remaining < remainingBefore ? 0 : stepsWithoutProgress + 1
+            remainingBefore = remaining
+            if stepsWithoutProgress >= 3, length <= 120 {
+                logger.notice("Stopping the photo pass: macOS is not drawing the concealed items")
+                break
+            }
+        }
+
+        let remaining = itemsNeedingPictures().count
+        logger.notice("Photo pass finished with \(remaining, privacy: .public) items still missing a picture")
+        nativeHiding.setHidden(
+            true,
+            section: .hidden,
+            anchorPosition: controlPosition,
+            screen: screen,
+            controlFrame: currentIceButtonFrame()
+        )
+        lastNativeConcealmentChange = .now
+    }
+
+    /// Confirms that Ice's own button is still on the bar after a spacer was
+    /// widened. The always-hidden spacer's position is a guess, and a spacer
+    /// that lands to the right of Ice pushes Ice's button into the overflow,
+    /// leaving no way to click it. Withdraw the spacers if that happens.
+    @available(macOS 27.0, *)
+    private func scheduleNativeConcealmentCheck(screen: NSScreen) {
+        nativeConcealmentCheckTask?.cancel()
+        nativeConcealmentCheckTask = Task { [weak self] in
+            // Accessibility can briefly report no settled frame while hosted
+            // variants update, so only a repeated miss counts as a failure.
+            for _ in 0 ..< 4 {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                guard let self, macOS27Controller.isConcealingItems else { return }
+                if isIceButtonOnBar(screen: screen) { return }
+            }
+            guard let self, !Task.isCancelled, macOS27Controller.isConcealingItems else { return }
+            logger.error("Ice's button left the menu bar after hiding; showing all items")
+            let controlPosition = controlItem(withName: .visible)?.preferredPosition ?? 0
+            cancelNativeConcealment()
+            nativeHiding.setHidden(false, section: .alwaysHidden, anchorPosition: controlPosition, screen: screen)
+            nativeHiding.setHidden(false, section: .hidden, anchorPosition: controlPosition, screen: screen)
+            macOS27Controller.isConcealingItems = false
+            for section in sections { section.controlItem.state = .showSection }
+        }
+    }
+
+    /// Returns whether Ice's visible control item is on the menu bar strip of
+    /// the given screen and to the right of every widened spacer.
+    @available(macOS 27.0, *)
+    private func isIceButtonOnBar(screen: NSScreen) -> Bool {
+        let display = CGDisplayBounds(screen.displayID)
+        let strip = CGRect(x: display.minX, y: display.minY, width: display.width, height: 40)
+        let items = MacOS27MenuBarItemProvider.ownMenuBarItems()
+        guard let ice = items.first(matching: .visibleControlItem), strip.contains(ice.bounds) else {
+            return false
+        }
+        for section in [MenuBarSection.Name.hidden, .alwaysHidden] where nativeHiding.isConcealing(section) {
+            if
+                let spacer = items.first(matching: .nativeBoundary(for: section)),
+                strip.contains(spacer.bounds),
+                spacer.bounds.minX >= ice.bounds.minX
+            {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Returns the current frame of Ice's visible control item, read through
+    /// Accessibility from Ice's own process.
+    @available(macOS 27.0, *)
+    private func currentIceButtonFrame() -> CGRect? {
+        MacOS27MenuBarItemProvider.ownMenuBarItems().first(matching: .visibleControlItem)?.bounds
+    }
+
+    /// Applies the latest requested visibility once the given delay has passed.
+    @available(macOS 27.0, *)
+    private func scheduleDeferredNativeVisibilitySync(after delay: Duration) {
+        guard deferredNativeVisibilityTask == nil else { return }
+        deferredNativeVisibilityTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self else { return }
+            deferredNativeVisibilityTask = nil
+            syncNativeVisibility()
+        }
+    }
+
+    /// Logs a macOS 27 visibility decision when it differs from the last one,
+    /// so the periodic cache refresh doesn't repeat it every five seconds.
+    private func logNativeVisibilityDecision(_ decision: String) {
+        guard decision != lastNativeVisibilityDecision else { return }
+        lastNativeVisibilityDecision = decision
+        logger.notice("macOS 27 visibility: \(decision, privacy: .public)")
+    }
+
+    private func cancelNativeConcealment() {
+        guard nativeConcealmentTask != nil else { return }
+        nativeVisibilityGeneration &+= 1
+        nativeConcealmentTask?.cancel()
+        nativeConcealmentTask = nil
+    }
+
+    /// Even a third-party-to-third-party drag depends on the current native
+    /// row: withdrawing or resizing Ice's boundary would move its endpoints.
+    /// Pin only the event sequence, not the asynchronous result verification.
+    func beginNativeDrag() {
+        nativeDragVisibility.beginDrag()
+    }
+
+    func endNativeDrag() {
+        if nativeDragVisibility.endDrag() {
+            syncNativeVisibility()
+        }
+    }
+
+    /// Temporarily reveals items concealed for the Ice Bar, so one of them
+    /// can be clicked where MenuBarAgent draws it.
+    @available(macOS 27.0, *)
+    func beginIceBarReveal() {
+        iceBarRevealDepth += 1
+        syncNativeVisibility()
+    }
+
+    /// Ends a temporary reveal started by `beginIceBarReveal()`.
+    @available(macOS 27.0, *)
+    func endIceBarReveal() {
+        iceBarRevealDepth = max(0, iceBarRevealDepth - 1)
+        syncNativeVisibility()
+    }
+
+    /// Restore the latest requested state even if the bar closes or capture
+    /// is cancelled. Click reveals remain independent of photo reveals.
+    @available(macOS 27.0, *)
+    func withImageCaptureReveal(for item: MenuBarItem, operation: () async -> Void) async {
+        guard let appState else { return }
+        if appState.settings.advanced.hideAppsWithoutOverflow {
+            guard let bundle = macOS27Controller.applicationBundleIdentifier(for: item) else {
+                await operation()
+                return
+            }
+            imageCaptureBundle = bundle
+            syncNativeVisibility()
+            defer {
+                imageCaptureBundle = nil
+                syncNativeVisibility()
+            }
+            await operation()
+        } else {
+            beginIceBarReveal()
+            defer { endIceBarReveal() }
+            await operation()
+        }
+    }
+
+    /// A click after Layout toggles the actual, currently expanded bar.
+    func prepareForControlToggle() {
+        guard #available(macOS 27.0, *) else { return }
+        lastUserToggleTimestamp = .now
+        needsUserActionToAlignBoundary = false
+        guard macOS27Controller.isLayoutEditing else { return }
+        for section in sections { section.controlItem.state = .showSection }
+        macOS27Controller.endLayoutEditing()
     }
 
     /// Configures the internal observers for the manager.
     private func configureCancellables() {
         var c = Set<AnyCancellable>()
+
+        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in self?.appHiding.release() }
+            .store(in: &c)
+
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.syncNativeVisibility() }
+            .store(in: &c)
 
         NSApp.publisher(for: \.currentSystemPresentationOptions)
             .receive(on: DispatchQueue.main)
@@ -114,6 +586,7 @@ final class MenuBarManager: ObservableObject {
         NSWorkspace.shared.publisher(for: \.frontmostApplication)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
+                guard #unavailable(macOS 27.0) else { return }
                 if
                     let self,
                     let appState,
@@ -136,6 +609,23 @@ final class MenuBarManager: ObservableObject {
             }
             .store(in: &c)
 
+        // SwiftUI does not reliably send `onDisappear` when the Settings
+        // window is merely ordered out. End Layout's temporary reveal from the
+        // window lifecycle as well, so closing Layout cannot leave every item
+        // exposed and consume the next Ice click as a state correction.
+        $settingsWindow
+            .removeNil()
+            .flatMap { $0.publisher(for: \.isVisible) }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] isVisible in
+                guard let self, !isVisible else { return }
+                if #available(macOS 27.0, *), macOS27Controller.isLayoutEditing {
+                    macOS27Controller.endLayoutEditing()
+                }
+            }
+            .store(in: &c)
+
         $settingsWindow
             .removeNil()
             .flatMap { $0.publisher(for: \.isVisible) }
@@ -150,6 +640,7 @@ final class MenuBarManager: ObservableObject {
         Publishers.MergeMany(sections.map { $0.controlItem.$state })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
+                guard #unavailable(macOS 27.0) else { return }
                 guard let self, let appState else {
                     return
                 }
@@ -222,6 +713,10 @@ final class MenuBarManager: ObservableObject {
 
     /// Updates the ``averageColorInfo`` property with the current average color
     /// of the menu bar.
+    ///
+    /// The window list and the capture take long enough to be felt in Ice's
+    /// own interface, and this runs on a timer while the settings window is
+    /// open, so the work happens off the main thread.
     func updateAverageColorInfo() {
         guard
             let settingsWindow,
@@ -230,32 +725,31 @@ final class MenuBarManager: ObservableObject {
         else {
             return
         }
-
-        let windows = WindowInfo.createWindows(option: .onScreen)
         let displayID = screen.displayID
-
-        guard
-            let menuBarWindow = WindowInfo.menuBarWindow(from: windows, for: displayID),
-            let wallpaperWindow = WindowInfo.wallpaperWindow(from: windows, for: displayID)
-        else {
-            return
-        }
-
-        guard
-            let image = ScreenCapture.captureWindows(
-                with: [menuBarWindow.windowID, wallpaperWindow.windowID],
-                screenBounds: withMutableCopy(of: wallpaperWindow.bounds) { $0.size.height = 1 },
-                option: .nominalResolution
-            ),
-            let color = image.averageColor(option: .ignoreAlpha)
-        else {
-            return
-        }
-
-        let info = MenuBarAverageColorInfo(color: color, source: .menuBarWindow)
-
-        if averageColorInfo != info {
-            averageColorInfo = info
+        averageColorTask?.cancel()
+        averageColorTask = Task { [weak self] in
+            let info = await Task.detached(priority: .utility) {
+                let windows = WindowInfo.createWindows(option: .onScreen)
+                guard
+                    let menuBarWindow = WindowInfo.menuBarWindow(from: windows, for: displayID),
+                    let wallpaperWindow = WindowInfo.wallpaperWindow(from: windows, for: displayID),
+                    let image = ScreenCapture.captureWindows(
+                        with: [menuBarWindow.windowID, wallpaperWindow.windowID],
+                        screenBounds: withMutableCopy(of: wallpaperWindow.bounds) { $0.size.height = 1 },
+                        option: .nominalResolution
+                    ),
+                    let color = image.averageColor(option: .ignoreAlpha)
+                else {
+                    return nil as MenuBarAverageColorInfo?
+                }
+                return MenuBarAverageColorInfo(color: color, source: .menuBarWindow)
+            }.value
+            guard let self, let info, !Task.isCancelled else {
+                return
+            }
+            if averageColorInfo != info {
+                averageColorInfo = info
+            }
         }
     }
 

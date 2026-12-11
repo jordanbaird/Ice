@@ -44,14 +44,16 @@ struct GeneralSettingsPane: View {
             IceSection {
                 iceBarOptions
             }
-            IceSection {
-                showOptions
-            }
-            IceSection {
-                rehideOptions
-            }
-            IceSection {
-                spacingOptions
+            if #unavailable(macOS 27.0) {
+                IceSection {
+                    showOptions
+                }
+                IceSection {
+                    rehideOptions
+                }
+                IceSection {
+                    spacingOptions
+                }
             }
         }
     }
@@ -177,6 +179,13 @@ struct GeneralSettingsPane: View {
         useIceBar
         if settings.useIceBar {
             iceBarLocationPicker
+            iceBarItemSpacingSlider
+            if #available(macOS 26.0, *) {
+                iceBarGlassDarknessSlider
+                iceBarBackgroundTransparencySlider
+            } else {
+                iceBarBackgroundOpacitySlider
+            }
         }
     }
 
@@ -184,6 +193,81 @@ struct GeneralSettingsPane: View {
     private var useIceBar: some View {
         Toggle("Use Ice Bar", isOn: $settings.useIceBar)
             .annotation("Show hidden menu bar items in a separate bar below the menu bar.")
+    }
+
+    @ViewBuilder
+    private var iceBarBackgroundOpacitySlider: some View {
+        LabeledContent {
+            IceSlider(
+                LocalizedStringKey("\(Int((settings.iceBarBackgroundOpacity * 100).rounded()))%"),
+                value: $settings.iceBarBackgroundOpacity,
+                in: 0...1,
+                step: 0.05
+            )
+        } label: {
+            Text("Background opacity")
+        }
+        .annotation("How opaque the Ice Bar's background is. Items stay fully visible.")
+    }
+
+    @ViewBuilder
+    private var iceBarItemSpacingSlider: some View {
+        LabeledContent {
+            endLabeledSlider(
+                value: $settings.iceBarItemSpacing,
+                in: 0...24,
+                minimumSymbol: "arrow.right.and.line.vertical.and.arrow.left",
+                maximumSymbol: "arrow.left.and.line.vertical.and.arrow.right"
+            )
+        } label: {
+            Text("Icon spacing")
+        }
+        .annotation("How much space sits between the icons in the Ice Bar.")
+    }
+
+    @ViewBuilder
+    private var iceBarGlassDarknessSlider: some View {
+        LabeledContent {
+            endLabeledSlider(
+                value: $settings.iceBarGlassDarkness,
+                minimumSymbol: "circle",
+                maximumSymbol: "circle.fill"
+            )
+        } label: {
+            Text("Darkness")
+        }
+        .annotation("The shade over the Ice Bar's glass, from white to black.")
+    }
+
+    /// A slider in the style of System Settings: no value shown, and a symbol
+    /// at each end for what the ends mean.
+    @ViewBuilder
+    private func endLabeledSlider(
+        value: Binding<Double>,
+        in bounds: ClosedRange<Double> = 0...1,
+        minimumSymbol: String,
+        maximumSymbol: String
+    ) -> some View {
+        EndLabeledSlider(
+            value: value,
+            bounds: bounds,
+            minimumSymbol: minimumSymbol,
+            maximumSymbol: maximumSymbol
+        )
+    }
+
+    @ViewBuilder
+    private var iceBarBackgroundTransparencySlider: some View {
+        LabeledContent {
+            endLabeledSlider(
+                value: $settings.iceBarBackgroundTransparency,
+                minimumSymbol: "square.fill",
+                maximumSymbol: "square.dashed"
+            )
+        } label: {
+            Text("Transparency")
+        }
+        .annotation("How much of the glass the shade covers. 100% is bare Liquid Glass; 0% is solid.")
     }
 
     @ViewBuilder
@@ -209,8 +293,10 @@ struct GeneralSettingsPane: View {
 
     @ViewBuilder
     private var showOptions: some View {
-        Toggle("Show on click", isOn: $settings.showOnClick)
-            .annotation("Click inside an empty area of the menu bar to show hidden menu bar items.")
+        if #unavailable(macOS 27.0) {
+            Toggle("Show on click", isOn: $settings.showOnClick)
+                .annotation("Click inside an empty area of the menu bar to show hidden menu bar items.")
+        }
         Toggle("Show on hover", isOn: $settings.showOnHover)
             .annotation("Hover over an empty area of the menu bar to show hidden menu bar items.")
         Toggle("Show on scroll", isOn: $settings.showOnScroll)
@@ -332,5 +418,54 @@ struct GeneralSettingsPane: View {
             }
             isApplyingItemSpacingOffset = false
         }
+    }
+}
+
+// MARK: - EndLabeledSlider
+
+/// A slider that tracks the pointer in local state and passes the value on at
+/// a steady rate.
+///
+/// Writing every intermediate value straight to the settings republishes the
+/// whole pane and saves a default on each one, which makes the knob catch.
+private struct EndLabeledSlider: View {
+    @Binding var value: Double
+
+    let bounds: ClosedRange<Double>
+    let minimumSymbol: String
+    let maximumSymbol: String
+
+    @State private var draft: Double?
+
+    private var sliderValue: Binding<Double> {
+        Binding {
+            draft ?? value
+        } set: { newValue in
+            // Only the knob moves during a drag. Writing the setting here
+            // republishes every row of the settings pane, and rebuilding the
+            // icon menus and the launch-at-login toggle is what makes the
+            // knob catch. The value is committed when the drag ends.
+            draft = newValue
+        }
+    }
+
+    var body: some View {
+        Slider(
+            value: sliderValue,
+            in: bounds,
+            onEditingChanged: { isEditing in
+                guard !isEditing else {
+                    return
+                }
+                if let draft {
+                    value = draft
+                }
+                draft = nil
+            },
+            minimumValueLabel: Image(systemName: minimumSymbol).foregroundStyle(.secondary),
+            maximumValueLabel: Image(systemName: maximumSymbol).foregroundStyle(.secondary),
+            label: { EmptyView() }
+        )
+        .controlSize(.small)
     }
 }

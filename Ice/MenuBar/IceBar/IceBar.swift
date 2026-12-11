@@ -18,9 +18,15 @@ final class IceBarPanel: NSPanel {
 
     /// The currently displayed section.
     private(set) var currentSection: MenuBarSection.Name?
+    private(set) var presentationGeneration: UInt = 0
+    private var imageRefreshTask: Task<Void, Never>?
 
     /// Storage for internal observers.
     private var cancellables = Set<AnyCancellable>()
+
+    /// A passive monitor that closes the panel when the user clicks in
+    /// another app, used on macOS 27 where Ice installs no event taps.
+    private var outsideClickMonitor: Any?
 
     /// Creates a new Ice Bar panel.
     init() {
@@ -74,7 +80,9 @@ final class IceBarPanel: NSPanel {
             }
             .store(in: &c)
 
-        if let controlItem = appState?.menuBarManager.controlItem(withName: .hidden) {
+        // On macOS 27, the hidden section's control item is never added to the
+        // menu bar, so its missing frame says nothing about the menu bar.
+        if #unavailable(macOS 27.0), let controlItem = appState?.menuBarManager.controlItem(withName: .hidden) {
             // Use the hidden control item's frame to determine if the menu bar
             // is hidden. Hide the panel if so.
             controlItem.$frame
@@ -109,7 +117,8 @@ final class IceBarPanel: NSPanel {
         }
 
         func getOrigin(for iceBarLocation: IceBarLocation) -> CGPoint {
-            let menuBarHeight = screen.getMenuBarHeight() ?? 0
+            let menuBarHeight = screen.getMenuBarHeight()
+                ?? max(screen.frame.maxY - screen.visibleFrame.maxY, NSStatusBar.system.thickness)
             let originY = ((screen.frame.maxY - 1) - menuBarHeight) - frame.height
 
             var originForRightOfScreen: CGPoint {
@@ -139,6 +148,17 @@ final class IceBarPanel: NSPanel {
                 let lowerBound = screen.frame.minX
                 let upperBound = screen.frame.maxX - frame.width
 
+                if #available(macOS 27.0, *) {
+                    guard
+                        lowerBound <= upperBound,
+                        let itemBounds = MacOS27MenuBarItemProvider.ownMenuBarItems()
+                            .first(matching: .visibleControlItem)?.bounds
+                    else {
+                        return originForRightOfScreen
+                    }
+                    return CGPoint(x: (itemBounds.midX - frame.width / 2).clamped(to: lowerBound...upperBound), y: originY)
+                }
+
                 guard
                     lowerBound <= upperBound,
                     let controlItem = appState.itemManager.itemCache.managedItems.first(matching: .visibleControlItem),
@@ -167,16 +187,23 @@ final class IceBarPanel: NSPanel {
         // before updating the caches.
         appState.navigationState.isIceBarPresented = true
         currentSection = section
+        presentationGeneration &+= 1
 
-        let cacheTask = Task(timeout: .seconds(1)) {
-            await appState.itemManager.cacheItemsIfNeeded()
-            await appState.imageCache.updateCache()
-        }
+        // On macOS 27, refreshing walks every running app's accessibility tree
+        // and routinely hits the timeout, while concealed items can't be read or
+        // captured anyway. Show the cached items at once; the periodic refresh
+        // keeps them current.
+        if #unavailable(macOS 27.0) {
+            let cacheTask = Task(timeout: .seconds(1)) {
+                await appState.itemManager.cacheItemsIfNeeded()
+                await appState.imageCache.updateCache()
+            }
 
-        do {
-            try await cacheTask.value
-        } catch {
-            Logger.default.error("Cache update failed when showing IceBarPanel - \(error)")
+            do {
+                try await cacheTask.value
+            } catch {
+                Logger.default.error("Cache update failed when showing IceBarPanel - \(error)")
+            }
         }
 
         contentView = IceBarHostingView(
@@ -197,6 +224,35 @@ final class IceBarPanel: NSPanel {
         colorManager.updateAllProperties(with: frame, screen: screen)
 
         orderFrontRegardless()
+
+        if #available(macOS 27.0, *) {
+            imageRefreshTask?.cancel()
+            imageRefreshTask = Task {
+                await appState.imageCache.updateCache(sections: [section])
+            }
+        }
+
+        if #available(macOS 27.0, *), outsideClickMonitor == nil {
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+            ) { [weak self] event in
+                guard let self, isVisible, !frame.contains(NSEvent.mouseLocation) else {
+                    return
+                }
+                // MenuBarAgent receives clicks on Ice's own button. Leave those
+                // to the button's action, which closes the Ice Bar; closing it
+                // here would make that action open it again.
+                if
+                    let location = event.cgEvent?.location ?? MouseHelpers.locationCoreGraphics,
+                    let iceBounds = MacOS27MenuBarItemProvider.ownMenuBarItems()
+                        .first(matching: .visibleControlItem)?.bounds,
+                    iceBounds.insetBy(dx: -2, dy: -2).contains(location)
+                {
+                    return
+                }
+                hide()
+            }
+        }
     }
 
     /// Hides the panel.
@@ -211,6 +267,13 @@ final class IceBarPanel: NSPanel {
     }
 
     override func close() {
+        presentationGeneration &+= 1
+        imageRefreshTask?.cancel()
+        imageRefreshTask = nil
+        if let outsideClickMonitor {
+            NSEvent.removeMonitor(outsideClickMonitor)
+            self.outsideClickMonitor = nil
+        }
         super.close()
         contentView = nil
         currentSection = nil
@@ -312,26 +375,75 @@ private struct IceBarContentView: View {
         }
     }
 
+    private var backgroundOpacity: Double {
+        appState.settings.general.iceBarBackgroundOpacity
+    }
+
     private var shadowOpacity: CGFloat {
         configuration.current.hasShadow ? 0.5 : 0.33
     }
 
+    /// The layer drawn between the Liquid Glass background and the items.
+    ///
+    /// Darkness chooses its shade, from white to black, and transparency
+    /// chooses how much of the glass it covers: fully transparent leaves the
+    /// bare glass, and opaque leaves a solid bar in that shade.
+    private var glassTintFill: Color {
+        let settings = appState.settings.general
+        return Color(white: 1 - settings.iceBarGlassDarkness)
+            .opacity(1 - settings.iceBarBackgroundTransparency)
+    }
+
     var body: some View {
+        if #available(macOS 26.0, *) {
+            glassBody
+        } else {
+            menuBarStyleBody
+        }
+    }
+
+    /// A dark Liquid Glass bar. Monochrome glyphs are templates, so they draw
+    /// in the white foreground style.
+    @available(macOS 26.0, *)
+    private var glassBody: some View {
+        content
+            .frame(height: contentHeight)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
+            .foregroundStyle(.white)
+            .clipShape(clipShape)
+            .background {
+                clipShape.fill(glassTintFill)
+            }
+            .glassEffect(.regular, in: clipShape)
+            .environment(\.colorScheme, .dark)
+            .padding(5)
+            .frame(maxWidth: screen.frame.width)
+            .fixedSize()
+            .onFrameChange(update: $frame)
+    }
+
+    private var menuBarStyleBody: some View {
         ZStack {
             content
                 .frame(height: contentHeight)
                 .padding(.horizontal, horizontalPadding)
                 .padding(.vertical, verticalPadding)
-                .menuBarItemContainer(appState: appState, colorInfo: colorManager.colorInfo)
+                .menuBarItemContainer(
+                    appState: appState,
+                    colorInfo: colorManager.colorInfo,
+                    backgroundOpacity: backgroundOpacity
+                )
                 .foregroundStyle(colorManager.colorInfo?.color.brightness ?? 0 > 0.67 ? .black : .white)
                 .clipShape(clipShape)
-                .shadow(color: .black.opacity(shadowOpacity), radius: 2.5)
+                .shadow(color: .black.opacity(shadowOpacity * backgroundOpacity), radius: 2.5)
 
             if configuration.current.hasBorder {
                 clipShape
                     .inset(by: configuration.current.borderWidth / 2)
                     .stroke(lineWidth: configuration.current.borderWidth)
                     .foregroundStyle(Color(cgColor: configuration.current.borderColor))
+                    .opacity(backgroundOpacity)
             }
         }
         .padding(5)
@@ -368,12 +480,12 @@ private struct IceBarContentView: View {
                     .controlSize(.small)
             }
             .padding(.horizontal, 10)
-        } else if imageCache.cacheFailed(for: section) {
+        } else if #unavailable(macOS 27.0), imageCache.cacheFailed(for: section) {
             Text("Unable to display menu bar items")
                 .padding(.horizontal, 10)
         } else {
             ScrollView(.horizontal) {
-                HStack(spacing: 0) {
+                HStack(spacing: appState.settings.general.iceBarItemSpacing) {
                     ForEach(items, id: \.windowID) { item in
                         IceBarItemView(
                             imageCache: imageCache,
@@ -411,6 +523,12 @@ private struct IceBarItemView: View {
                 return
             }
             menuBarManager.section(withName: section)?.hide()
+            if #available(macOS 27.0, *) {
+                Task {
+                    await itemManager.clickConcealedItem(item, with: .left)
+                }
+                return
+            }
             Task {
                 try await Task.sleep(for: .milliseconds(25))
                 if Bridging.isWindowOnScreen(item.windowID) {
@@ -428,6 +546,12 @@ private struct IceBarItemView: View {
                 return
             }
             menuBarManager.section(withName: section)?.hide()
+            if #available(macOS 27.0, *) {
+                Task {
+                    await itemManager.clickConcealedItem(item, with: .right)
+                }
+                return
+            }
             Task {
                 try await Task.sleep(for: .milliseconds(25))
                 if Bridging.isWindowOnScreen(item.windowID) {
@@ -440,27 +564,165 @@ private struct IceBarItemView: View {
     }
 
     private var image: NSImage? {
-        guard let cachedImage = imageCache.images[item.tag] else {
+        if #available(macOS 27.0, *) {
+            if
+                let cachedImage = imageCache.images[item.tag],
+                let glyph = IceBarGlyphImages.image(for: cachedImage, tag: item.tag)
+            {
+                return glyph
+            }
+            let items = itemManager.itemCache.managedItems
+            let key = MacOS27SavedItemImages.key(for: item, among: items)
+            if
+                let savedImage = MacOS27SavedItemImages.image(forKey: key),
+                let glyph = IceBarGlyphImages.image(for: savedImage, tag: item.tag)
+            {
+                return glyph
+            }
             return nil
         }
-        return cachedImage.nsImage
+        return imageCache.images[item.tag]?.nsImage
     }
 
     var body: some View {
-        if let image {
-            Image(nsImage: image)
-                .contentShape(Rectangle())
-                .overlay {
-                    IceBarItemClickView(
-                        item: item,
-                        leftClickAction: leftClickAction,
-                        rightClickAction: rightClickAction
-                    )
-                }
-                .accessibilityLabel(item.displayName)
-                .accessibilityAction(named: "left click", leftClickAction)
-                .accessibilityAction(named: "right click", rightClickAction)
+        Group {
+            if let image {
+                Image(nsImage: image)
+                .renderingMode(image.isTemplate ? .template : .original)
+            } else {
+                // Preserve access to an item while its real glyph is pending.
+                Text(item.displayName)
+                    .font(.system(size: 11))
+                    .padding(.horizontal, 7)
+                    .frame(height: 22)
+            }
         }
+        .contentShape(Rectangle())
+        .overlay {
+            IceBarItemClickView(
+                item: item,
+                leftClickAction: leftClickAction,
+                rightClickAction: rightClickAction
+            )
+        }
+        .help(item.displayName)
+        .accessibilityLabel(item.displayName)
+        .accessibilityAction(named: "left click", leftClickAction)
+        .accessibilityAction(named: "right click", rightClickAction)
+    }
+}
+
+// MARK: - IceBarGlyphImages
+
+/// Converts captured menu bar crops into glyphs for the Ice Bar on macOS 27.
+///
+/// Other apps' status item images aren't available through any API, so the
+/// crops come from a capture of the menu bar. Removing the bar's background
+/// lets monochrome glyphs take the Ice Bar's foreground color, and colored
+/// glyphs keep their colors on a transparent background.
+@available(macOS 27.0, *)
+@MainActor
+private enum IceBarGlyphImages {
+    private static let cache = NSCache<AnyObject, NSImage>()
+
+    /// Returns the glyph for a capture, or `nil` when the menu bar background
+    /// can't be separated from it. A raw crop is never returned: it would show
+    /// a rectangle of wallpaper around the glyph.
+    static func image(for capturedImage: MenuBarItemImageCache.CapturedImage, tag: MenuBarItemTag) -> NSImage? {
+        let key = capturedImage.cgImage as AnyObject
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        let glyph = MenuBarGlyphImage.make(from: capturedImage.cgImage)
+        guard let glyph, let trimmed = trimmedToVisiblePixels(glyph.image) else {
+            if MacOS27GlyphDebug.isEnabled {
+                MacOS27GlyphDebug.log("Ice Bar \(tag): no glyph extracted from \(capturedImage.cgImage.width)x\(capturedImage.cgImage.height)")
+            }
+            return nil
+        }
+        let image = centeredImage(trimmed, scale: capturedImage.scale)
+        image.isTemplate = glyph.isTemplate
+        if MacOS27GlyphDebug.isEnabled {
+            MacOS27GlyphDebug.write(glyph.image, name: "\(tag)-glyph")
+            MacOS27GlyphDebug.write(trimmed, name: "\(tag)-trimmed")
+            let captureSize = "\(capturedImage.cgImage.width)x\(capturedImage.cgImage.height)"
+            MacOS27GlyphDebug.log("Ice Bar \(tag): capture \(captureSize) at \(capturedImage.scale)x, template \(glyph.isTemplate), trimmed \(trimmed.width)x\(trimmed.height)")
+        }
+        cache.setObject(image, forKey: key)
+        return image
+    }
+
+    /// Draws a glyph centered in a slot of uniform height. Apps report status
+    /// item frames with different vertical offsets, so crops taken from those
+    /// frames place their glyphs at different heights.
+    private static func centeredImage(_ glyph: CGImage, scale: CGFloat) -> NSImage {
+        let glyphSize = CGSize(
+            width: CGFloat(glyph.width) / scale,
+            height: CGFloat(glyph.height) / scale
+        )
+        let horizontalPadding: CGFloat = 7
+        let slotSize = CGSize(
+            width: glyphSize.width + horizontalPadding * 2,
+            height: max(22, glyphSize.height)
+        )
+        return NSImage(size: slotSize, flipped: false) { bounds in
+            guard let context = NSGraphicsContext.current?.cgContext else {
+                return false
+            }
+            context.interpolationQuality = .high
+            context.draw(glyph, in: CGRect(
+                x: ((bounds.width - glyphSize.width) / 2).rounded(),
+                y: ((bounds.height - glyphSize.height) / 2).rounded(),
+                width: glyphSize.width,
+                height: glyphSize.height
+            ))
+            return true
+        }
+    }
+
+    /// Crops an image with transparency to the bounds of its visible pixels.
+    private static func trimmedToVisiblePixels(_ image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else {
+            return nil
+        }
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn = pixels.withUnsafeMutableBytes { bytes -> Bool in
+            guard let context = CGContext(
+                data: bytes.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return false
+            }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drawn else {
+            return nil
+        }
+        // Bitmap context rows run top to bottom, matching `cropping(to:)`.
+        var minX = width
+        var minY = height
+        var maxX = -1
+        var maxY = -1
+        for y in 0 ..< height {
+            for x in 0 ..< width where pixels[(y * width + x) * 4 + 3] > 12 {
+                minX = min(minX, x)
+                maxX = max(maxX, x)
+                minY = min(minY, y)
+                maxY = max(maxY, y)
+            }
+        }
+        guard maxX >= minX, maxY >= minY else {
+            return nil
+        }
+        return image.cropping(to: CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1))
     }
 }
 

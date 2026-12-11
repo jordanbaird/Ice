@@ -248,7 +248,8 @@ final class MenuBarItemImageCache: ObservableObject {
     @available(macOS 27.0, *)
     private nonisolated func captureMacOS27Images(
         of items: [MenuBarItem],
-        displayID: CGDirectDisplayID
+        displayID: CGDirectDisplayID,
+        presentationGeneration: UInt? = nil
     ) async -> CaptureResult {
         let capturable = items.filter { !$0.isControlItem || $0.tag == .visibleControlItem }
         guard !capturable.isEmpty else { return CaptureResult() }
@@ -261,12 +262,30 @@ final class MenuBarItemImageCache: ObservableObject {
             // position without another full running-application AX scan.
             let sourcePIDs = Set(capturable.map { $0.sourcePID ?? $0.ownerPID })
             let namespaces = Set(capturable.map(\.tag.namespace))
-            let refreshedItems = await Task.detached(priority: .userInitiated) {
+            var refreshedItems = await Task.detached(priority: .userInitiated) {
                 MacOS27MenuBarItemProvider.menuBarItems(
                     sourcePIDs: sourcePIDs,
                     namespaces: namespaces
                 )
             }.value
+            if let presentationGeneration {
+                // Wait for two drawn, matching AX snapshots. Assertions can
+                // complete before animation settles. An item may never fit.
+                for _ in 0 ..< 12 {
+                    guard !Task.isCancelled, await isIceBarCaptureActive(generation: presentationGeneration) else { return result }
+                    do { try await Task.sleep(for: .milliseconds(100)) } catch { return result }
+                    let next = await Task.detached(priority: .userInitiated) {
+                        MacOS27MenuBarItemProvider.menuBarItems(sourcePIDs: sourcePIDs, namespaces: namespaces)
+                    }.value
+                    let settled = capturable.allSatisfy { original in
+                        guard let current = next.first(matching: original.tag), current.isOnScreen else { return false }
+                        return refreshedItems.first(matching: original.tag)?.bounds == current.bounds
+                    }
+                    refreshedItems = next
+                    if settled { break }
+                }
+                guard await isIceBarCaptureActive(generation: presentationGeneration) else { return result }
+            }
             let refreshedByTag = Dictionary(
                 refreshedItems.map { ($0.tag, $0) },
                 uniquingKeysWith: { current, _ in current }
@@ -304,6 +323,39 @@ final class MenuBarItemImageCache: ObservableObject {
         result.excluded = capturable.filter { result.images[$0.tag] == nil }
         logger.debug("macOS 27 thumbnails: \(result.images.count, privacy: .public) exact, \(result.excluded.count, privacy: .public) excluded")
         return result
+    }
+
+    @MainActor
+    private func isIceBarCaptureActive(generation: UInt? = nil) -> Bool {
+        guard let appState else { return false }
+        let controller = appState.menuBarManager.macOS27Controller
+        return appState.navigationState.isIceBarPresented &&
+            !controller.isLayoutEditing && !controller.isReorderInProgress &&
+            (generation == nil || generation == appState.menuBarManager.iceBarPanel.presentationGeneration)
+    }
+
+    /// Hidden apps have no drawn pixels on macOS 27. Reveal one owner at a
+    /// time so a full menu bar has room for the requested status glyphs.
+    @available(macOS 27.0, *)
+    @MainActor
+    private func captureIceBarImages(of items: [MenuBarItem], displayID: CGDirectDisplayID) async -> [MenuBarItemTag: CapturedImage] {
+        guard let appState, ScreenCapture.cachedCheckPermissions() else { return [:] }
+        let controller = appState.menuBarManager.macOS27Controller
+        let generation = controller.interactionGeneration
+        let presentation = appState.menuBarManager.iceBarPanel.presentationGeneration
+        let owners = Dictionary(grouping: items, by: { $0.sourcePID ?? $0.ownerPID })
+        var captured = [MenuBarItemTag: CapturedImage]()
+        for ownerItems in owners.values {
+            guard !Task.isCancelled, isIceBarCaptureActive(generation: presentation),
+                  controller.interactionGeneration == generation,
+                  let item = ownerItems.first else { break }
+            await appState.menuBarManager.withImageCaptureReveal(for: item) {
+                let result = await captureMacOS27Images(of: ownerItems, displayID: displayID, presentationGeneration: presentation)
+                captured.merge(result.images) { _, new in new }
+            }
+        }
+        guard isIceBarCaptureActive(generation: presentation), controller.interactionGeneration == generation else { return [:] }
+        return captured
     }
 
     @available(macOS 27.0, *)
@@ -454,15 +506,21 @@ final class MenuBarItemImageCache: ObservableObject {
         let generation = controller.interactionGeneration
 
         if #available(macOS 27.0, *) {
-            guard controller.isLayoutEditing, !controller.isReorderInProgress else { return }
+            guard ScreenCapture.cachedCheckPermissions(), !controller.isReorderInProgress else { return }
             let allItems = sections.flatMap { section in
                 appState.itemManager.itemCache.managedItems(for: section)
             }
-            let result = await captureMacOS27Images(
-                of: allItems,
-                displayID: displayID
-            )
-            newImages = result.images
+            if controller.isLayoutEditing {
+                let result = await captureMacOS27Images(of: allItems, displayID: displayID)
+                newImages = result.images
+            } else if isIceBarCaptureActive() {
+                let sectionItems = appState.menuBarManager.iceBarPanel.currentSection.map {
+                    appState.itemManager.itemCache.managedItems(for: $0)
+                } ?? []
+                newImages = await captureIceBarImages(of: sectionItems, displayID: displayID)
+            } else {
+                return
+            }
         } else {
             guard appState.hasPermission(.screenRecording) else { return }
 
@@ -491,7 +549,7 @@ final class MenuBarItemImageCache: ObservableObject {
         guard !Task.isCancelled, appState.itemManager.itemCache.displayID == displayID else { return }
         if #available(macOS 27.0, *) {
             guard
-                controller.isLayoutEditing,
+                controller.isLayoutEditing || isIceBarCaptureActive(),
                 !controller.isReorderInProgress,
                 controller.interactionGeneration == generation
             else {
@@ -570,6 +628,9 @@ final class MenuBarItemImageCache: ObservableObject {
         guard let appState else {
             return
         }
+        // A temporary reveal changes AX frames and therefore itemCache.
+        // Those notifications must not queue another reveal behind this one.
+        if #available(macOS 27.0, *), await isUpdating { return }
 
         let isIceBarPresented = await appState.navigationState.isIceBarPresented
         let isSearchPresented = await appState.navigationState.isSearchPresented

@@ -33,7 +33,7 @@ enum MacOS27SavedItemImages {
 
     /// Apps whose menu bar item keeps changing, such as one that counts down
     /// to the next meeting. A saved picture of those is wrong within minutes,
-    /// so they always show their app icon. Set the `IceBarNoPhotoApps` default
+    /// so their screenshots are kept in memory only. Set the `IceBarNoPhotoApps` default
     /// to a list of bundle identifiers to change this.
     static var appsWithoutPhotos: Set<String> {
         let stored = UserDefaults.standard.stringArray(forKey: "IceBarNoPhotoApps")

@@ -158,6 +158,15 @@ Native physical item order is preserved. System items remain under macOS control
 The macOS 27 Layout editor works with Accessibility alone and displays application
 icons when screen recording is unavailable.
 
+The Ice Bar displays captured status-item glyphs. Screen Recording is required
+for those images. Opening the bar starts a refresh, and the existing three-second
+image-cache timer refreshes it while it remains open. In app-hiding mode, Ice
+temporarily reveals one owner at a time, waits for stable AX geometry, captures
+the menu bar strip, and restores the latest requested visibility. This can
+briefly make that owner's icons visible in the native menu bar. Closing the bar
+or opening Layout invalidates the pending capture. A failed capture keeps the
+last real glyph, or an app-name placeholder if no capture exists.
+
 This is a private API and can change between macOS versions. Notification
 Center may be unavailable while the assertion is active. Turning the option
 off, revealing every section, or quitting Ice releases the assertion. A failed

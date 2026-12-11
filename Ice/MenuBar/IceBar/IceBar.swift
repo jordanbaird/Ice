@@ -18,6 +18,8 @@ final class IceBarPanel: NSPanel {
 
     /// The currently displayed section.
     private(set) var currentSection: MenuBarSection.Name?
+    private(set) var presentationGeneration: UInt = 0
+    private var imageRefreshTask: Task<Void, Never>?
 
     /// Storage for internal observers.
     private var cancellables = Set<AnyCancellable>()
@@ -185,6 +187,7 @@ final class IceBarPanel: NSPanel {
         // before updating the caches.
         appState.navigationState.isIceBarPresented = true
         currentSection = section
+        presentationGeneration &+= 1
 
         // On macOS 27, refreshing walks every running app's accessibility tree
         // and routinely hits the timeout, while concealed items can't be read or
@@ -222,6 +225,13 @@ final class IceBarPanel: NSPanel {
 
         orderFrontRegardless()
 
+        if #available(macOS 27.0, *) {
+            imageRefreshTask?.cancel()
+            imageRefreshTask = Task {
+                await appState.imageCache.updateCache(sections: [section])
+            }
+        }
+
         if #available(macOS 27.0, *), outsideClickMonitor == nil {
             outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
                 matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
@@ -257,6 +267,9 @@ final class IceBarPanel: NSPanel {
     }
 
     override func close() {
+        presentationGeneration &+= 1
+        imageRefreshTask?.cancel()
+        imageRefreshTask = nil
         if let outsideClickMonitor {
             NSEvent.removeMonitor(outsideClickMonitor)
             self.outsideClickMonitor = nil
@@ -322,16 +335,6 @@ private struct IceBarContentView: View {
 
     private var items: [MenuBarItem] {
         itemManager.itemCache.managedItems(for: section)
-    }
-
-    /// Whether items without a captured image show their app's icon instead.
-    /// Concealed items aren't drawn at all on macOS 27, so an image can be
-    /// missing even with screen recording permission.
-    private static var usesApplicationIconFallback: Bool {
-        if #available(macOS 27.0, *) {
-            return true
-        }
-        return false
     }
 
     private var configuration: MenuBarAppearanceConfigurationV2 {
@@ -451,7 +454,7 @@ private struct IceBarContentView: View {
 
     @ViewBuilder
     private var content: some View {
-        if !Self.usesApplicationIconFallback, !ScreenCapture.cachedCheckPermissions() {
+        if !ScreenCapture.cachedCheckPermissions() {
             HStack {
                 Text("The Ice Bar requires screen recording permissions.")
 
@@ -477,7 +480,7 @@ private struct IceBarContentView: View {
                     .controlSize(.small)
             }
             .padding(.horizontal, 10)
-        } else if !Self.usesApplicationIconFallback, imageCache.cacheFailed(for: section) {
+        } else if #unavailable(macOS 27.0), imageCache.cacheFailed(for: section) {
             Text("Unable to display menu bar items")
                 .padding(.horizontal, 10)
         } else {
@@ -576,48 +579,36 @@ private struct IceBarItemView: View {
             {
                 return glyph
             }
-            return applicationIcon
+            return nil
         }
         return imageCache.images[item.tag]?.nsImage
     }
 
-    /// The icon of the app that owns the item, sized like a menu bar item.
-    private var applicationIcon: NSImage? {
-        guard
-            let application = NSRunningApplication(processIdentifier: item.sourcePID ?? item.ownerPID),
-            let icon = application.icon?.copy() as? NSImage
-        else {
-            return nil
-        }
-        icon.size = CGSize(width: 18, height: 18)
-        let image = NSImage(size: CGSize(width: 28, height: 22), flipped: false) { bounds in
-            icon.draw(in: CGRect(
-                x: (bounds.width - icon.size.width) / 2,
-                y: (bounds.height - icon.size.height) / 2,
-                width: icon.size.width,
-                height: icon.size.height
-            ))
-            return true
-        }
-        return image
-    }
-
     var body: some View {
-        if let image {
-            Image(nsImage: image)
+        Group {
+            if let image {
+                Image(nsImage: image)
                 .renderingMode(image.isTemplate ? .template : .original)
-                .contentShape(Rectangle())
-                .overlay {
-                    IceBarItemClickView(
-                        item: item,
-                        leftClickAction: leftClickAction,
-                        rightClickAction: rightClickAction
-                    )
-                }
-                .accessibilityLabel(item.displayName)
-                .accessibilityAction(named: "left click", leftClickAction)
-                .accessibilityAction(named: "right click", rightClickAction)
+            } else {
+                // Preserve access to an item while its real glyph is pending.
+                Text(item.displayName)
+                    .font(.system(size: 11))
+                    .padding(.horizontal, 7)
+                    .frame(height: 22)
+            }
         }
+        .contentShape(Rectangle())
+        .overlay {
+            IceBarItemClickView(
+                item: item,
+                leftClickAction: leftClickAction,
+                rightClickAction: rightClickAction
+            )
+        }
+        .help(item.displayName)
+        .accessibilityLabel(item.displayName)
+        .accessibilityAction(named: "left click", leftClickAction)
+        .accessibilityAction(named: "right click", rightClickAction)
     }
 }
 

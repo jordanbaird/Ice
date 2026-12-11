@@ -80,6 +80,8 @@ final class MenuBarManager: ObservableObject {
     private var needsUserActionToAlignBoundary = false
     /// The number of active temporary reveals of items concealed for the Ice Bar.
     private var iceBarRevealDepth = 0
+    /// Only the owner being photographed is revealed in app-hiding mode.
+    private var imageCaptureBundle: String?
 
     /// The managed sections in the menu bar.
     let sections = [
@@ -167,11 +169,13 @@ final class MenuBarManager: ObservableObject {
                 let concealed = (hideHidden ? cache[.hidden] : []) +
                     (section(withName: .alwaysHidden)?.isEnabled == true &&
                      section(withName: .alwaysHidden)?.isHidden == true ? cache[.alwaysHidden] : [])
-                let hiddenBundles = Set(concealed.compactMap(macOS27Controller.applicationBundleIdentifier))
+                let concealedBundles = Set(concealed.compactMap(macOS27Controller.applicationBundleIdentifier))
+                let hiddenBundles = concealedBundles.subtracting(imageCaptureBundle.map { [$0] } ?? [])
                 let knownBundles = Set(macOS27Controller.knownItemsForReordering()
                     .compactMap { $0.sourceApplication?.bundleIdentifier ?? $0.owningApplication?.bundleIdentifier })
                 appHiding.hideApplications(hiddenBundles, knownBundles: knownBundles)
-                macOS27Controller.isConcealingItems = !hiddenBundles.isEmpty
+                // Keep concealed snapshots and assignments during photo reflow.
+                macOS27Controller.isConcealingItems = !concealedBundles.isEmpty
             }
             return
         }
@@ -498,6 +502,30 @@ final class MenuBarManager: ObservableObject {
     func endIceBarReveal() {
         iceBarRevealDepth = max(0, iceBarRevealDepth - 1)
         syncNativeVisibility()
+    }
+
+    /// Restore the latest requested state even if the bar closes or capture
+    /// is cancelled. Click reveals remain independent of photo reveals.
+    @available(macOS 27.0, *)
+    func withImageCaptureReveal(for item: MenuBarItem, operation: () async -> Void) async {
+        guard let appState else { return }
+        if appState.settings.advanced.hideAppsWithoutOverflow {
+            guard let bundle = macOS27Controller.applicationBundleIdentifier(for: item) else {
+                await operation()
+                return
+            }
+            imageCaptureBundle = bundle
+            syncNativeVisibility()
+            defer {
+                imageCaptureBundle = nil
+                syncNativeVisibility()
+            }
+            await operation()
+        } else {
+            beginIceBarReveal()
+            defer { endIceBarReveal() }
+            await operation()
+        }
     }
 
     /// A click after Layout toggles the actual, currently expanded bar.

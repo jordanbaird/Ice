@@ -139,7 +139,22 @@ final class MenuBarManager: ObservableObject {
         $settingsWindow
             .removeNil()
             .flatMap { $0.publisher(for: \.isVisible) }
-            .discardMerge(Timer.publish(every: 5, on: .main, in: .default).autoconnect())
+            // (#819): every capture leaks a little WindowServer memory, so refresh
+            // the menu bar colour once a minute while Settings is open, not every 5 seconds,
+            // and right away when the theme or Space changes. (Nothing is captured while
+            // Settings is closed.)
+            .discardMerge(Timer.publish(every: 60, on: .main, in: .default).autoconnect())
+            .discardMerge(
+                Publishers.Merge(
+                    DistributedNotificationCenter.default()
+                        .publisher(for: DistributedNotificationCenter.interfaceThemeChangedNotification)
+                        .replace(with: ()),
+                    NSWorkspace.shared.notificationCenter
+                        .publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
+                        .replace(with: ())
+                )
+                .debounce(for: 0.5, scheduler: DispatchQueue.main)
+            )
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 self?.updateAverageColorInfo()

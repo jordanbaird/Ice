@@ -71,6 +71,11 @@ enum ScreenCapture {
     ///   - screenBounds: The bounds to capture, specified in screen coordinates.
     ///     Pass `nil` to capture the minimum rectangle that encloses the windows.
     ///   - option: Options that specify which parts of the windows are captured.
+    ///
+    /// - Important: Every call to the CGWindowList capture leaks about one 16 KB page
+    ///   inside WindowServer, freed only by a reboot (#819). Call it on demand, never on
+    ///   a short timer. ScreenCaptureKit avoids the leak, but it can't capture offscreen
+    ///   menu bar items, and each capture lights the screen-recording indicator.
     static func captureWindows(with windowIDs: [CGWindowID], screenBounds: CGRect? = nil, option: CGWindowImageOption = []) -> CGImage? {
         guard let array = Bridging.createCGWindowArray(with: windowIDs) else {
             return nil

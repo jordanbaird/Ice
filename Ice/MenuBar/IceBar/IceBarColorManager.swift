@@ -26,9 +26,12 @@ final class IceBarColorManager: ObservableObject {
         if let iceBarPanel {
             iceBarPanel.publisher(for: \.screen)
                 .receive(on: DispatchQueue.main)
-                .sink { [weak self] screen in
+                .sink { [weak self, weak iceBarPanel] screen in
+                    // (#819): only capture while the Ice Bar is shown.
                     guard
                         let self,
+                        let iceBarPanel,
+                        iceBarPanel.isVisible,
                         let screen,
                         screen == .main
                     else {
@@ -72,7 +75,7 @@ final class IceBarColorManager: ObservableObject {
                 }
                 .store(in: &c)
 
-            Publishers.Merge4(
+            Publishers.Merge3(
                 NSWorkspace.shared.notificationCenter
                     .publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
                     .replace(with: ()),
@@ -81,26 +84,26 @@ final class IceBarColorManager: ObservableObject {
                     .replace(with: ()),
                 DistributedNotificationCenter.default()
                     .publisher(for: DistributedNotificationCenter.interfaceThemeChangedNotification)
-                    .replace(with: ()),
-                Timer.publish(every: 5, on: .main, in: .default)
-                    .autoconnect()
                     .replace(with: ())
+                // (#819): no 5-second re-capture timer here. The Ice Bar's
+                // colour only changes with the Space, the screens or the theme.
             )
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak iceBarPanel] in
+                // (#819): this used to capture here every 5 seconds even while the
+                // Ice Bar was hidden, leaking WindowServer memory. Only capture while it's shown.
                 guard
                     let self,
                     let iceBarPanel,
+                    iceBarPanel.isVisible,
                     let screen = iceBarPanel.screen,
                     screen == .main
                 else {
                     return
                 }
                 updateWindowImage(for: screen)
-                if iceBarPanel.isVisible {
-                    withAnimation {
-                        self.updateColorInfo(with: iceBarPanel.frame, screen: screen)
-                    }
+                withAnimation {
+                    self.updateColorInfo(with: iceBarPanel.frame, screen: screen)
                 }
             }
             .store(in: &c)

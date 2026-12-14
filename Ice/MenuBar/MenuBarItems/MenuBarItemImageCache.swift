@@ -72,11 +72,47 @@ final class MenuBarItemImageCache: ObservableObject {
     private func configureCancellables() {
         var c = Set<AnyCancellable>()
 
-        if let appState {
-            Publishers.Merge3(
-                // Update every 3 seconds at minimum.
-                Timer.publish(every: 3, on: .main, in: .default).autoconnect().replace(with: ()),
+        // (#819): each capture leaks a little WindowServer memory. Keep the
+        // 3-second live refresh (it keeps changing items like clocks and graphs current), but
+        // only for the first 30 seconds after the Ice Bar, Search or Layout pane opens, not
+        // for as long as it stays open. Events below still refresh at any time.
+        Timer.publish(every: 3, on: .main, in: .default)
+            .autoconnect()
+            .sink { [weak self] _ in
+                guard let self else {
+                    return
+                }
+                Task { @MainActor in
+                    await self.updateCacheFromTimer()
+                }
+            }
+            .store(in: &c)
 
+        if let appState {
+            // Start the live window each time the Ice Bar, Search or Layout pane opens.
+            let navigationState = appState.navigationState
+            Publishers.Merge3(
+                navigationState.$isIceBarPresented.removeDuplicates().filter { $0 }.replace(with: ()),
+                navigationState.$isSearchPresented.removeDuplicates().filter { $0 }.replace(with: ()),
+                Publishers.CombineLatest3(
+                    navigationState.$isAppFrontmost,
+                    navigationState.$isSettingsPresented,
+                    navigationState.$settingsNavigationIdentifier
+                )
+                .map { $0 && $1 && $2 == .menuBarLayout }
+                .removeDuplicates()
+                .filter { $0 }
+                .replace(with: ())
+            )
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.presentationStart = ProcessInfo.processInfo.systemUptime
+                }
+            }
+            .store(in: &c)
+
+            Publishers.Merge(
                 // Update when the active space or screen parameters change.
                 Publishers.Merge(
                     NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.activeSpaceDidChangeNotification),
@@ -294,6 +330,25 @@ final class MenuBarItemImageCache: ObservableObject {
         }
 
         await updateCacheWithoutChecks(sections: sections)
+    }
+
+    /// When the Ice Bar, Search or Layout pane last opened, in system uptime seconds.
+    @MainActor private var presentationStart: TimeInterval?
+
+    /// How long after a presentation starts the 3-second timer keeps refreshing.
+    private static let liveRefreshWindow: TimeInterval = 30
+
+    /// The timer's entry point. Refreshes only during the live window. Whether anything
+    /// is actually presented is checked by ``updateCache()``.
+    @MainActor
+    private func updateCacheFromTimer() async {
+        guard
+            let presentationStart,
+            ProcessInfo.processInfo.systemUptime - presentationStart < Self.liveRefreshWindow
+        else {
+            return
+        }
+        await updateCache()
     }
 
     /// Updates the cache for all sections, if necessary.

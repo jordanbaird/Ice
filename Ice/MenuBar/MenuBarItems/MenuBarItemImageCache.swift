@@ -244,7 +244,7 @@ final class MenuBarItemImageCache: ObservableObject {
         return individualResult
     }
 
-    /// Captures the exact, composited menu-bar pixels while Layout is open.
+    /// Captures composited menu-bar pixels for Layout or the Ice Bar.
     @available(macOS 27.0, *)
     private nonisolated func captureMacOS27Images(
         of items: [MenuBarItem],
@@ -262,59 +262,45 @@ final class MenuBarItemImageCache: ObservableObject {
             // position without another full running-application AX scan.
             let sourcePIDs = Set(capturable.map { $0.sourcePID ?? $0.ownerPID })
             let namespaces = Set(capturable.map(\.tag.namespace))
-            var refreshedItems = await Task.detached(priority: .userInitiated) {
-                MacOS27MenuBarItemProvider.menuBarItems(
-                    sourcePIDs: sourcePIDs,
-                    namespaces: namespaces
-                )
-            }.value
-            if let presentationGeneration {
-                // Wait for two drawn, matching AX snapshots. Assertions can
-                // complete before animation settles. An item may never fit.
-                for _ in 0 ..< 12 {
-                    guard !Task.isCancelled, await isIceBarCaptureActive(generation: presentationGeneration) else { return result }
-                    do { try await Task.sleep(for: .milliseconds(100)) } catch { return result }
-                    let next = await Task.detached(priority: .userInitiated) {
-                        MacOS27MenuBarItemProvider.menuBarItems(sourcePIDs: sourcePIDs, namespaces: namespaces)
-                    }.value
-                    let settled = capturable.allSatisfy { original in
-                        guard let current = next.first(matching: original.tag), current.isOnScreen else { return false }
-                        return refreshedItems.first(matching: original.tag)?.bounds == current.bounds
-                    }
-                    refreshedItems = next
-                    if settled { break }
-                }
-                guard await isIceBarCaptureActive(generation: presentationGeneration) else { return result }
-            }
-            let refreshedByTag = Dictionary(
-                refreshedItems.map { ($0.tag, $0) },
-                uniquingKeysWith: { current, _ in current }
-            )
-            let liveItems = capturable.compactMap { refreshedByTag[$0.tag] }
-            if MacOS27GlyphDebug.isEnabled {
-                for item in capturable {
-                    let live = refreshedByTag[item.tag]
-                    MacOS27GlyphDebug.log(
-                        "Live \(item.tag): drawn=\(live?.isOnScreen.description ?? "missing") bounds=\(live?.bounds.debugDescription ?? "none")"
-                    )
-                }
-            }
-            if
-                let capture = await ScreenCapture.captureMenuBarDisplayStrip(displayID: displayID),
-                isPlausibleMacOS27Capture(capture)
-            {
-                MacOS27GlyphDebug.write(capture.image, name: "strip")
-                // A drag can occur while the screenshot is being produced.
-                // Only associate pixels with an item whose frame stayed put.
-                let afterCapture = await Task.detached(priority: .userInitiated) {
-                    MacOS27MenuBarItemProvider.menuBarItems(sourcePIDs: sourcePIDs, namespaces: namespaces)
+            func snapshot() async -> [MenuBarItem] {
+                await Task.detached(priority: .userInitiated) {
+                    MacOS27MenuBarItemProvider.menuBarItems(
+                        sourcePIDs: sourcePIDs, namespaces: namespaces, captureDisplayID: displayID
+                    ).filter(\.isOnScreen)
                 }.value
-                let stableItems = liveItems.filter { item in
-                    afterCapture.first(matching: item.tag)?.bounds == item.bounds
+            }
+            var previous = await snapshot()
+            // MenuBarAgent publishes destination AX frames before the pixels
+            // finish sliding into place. Allow a full animation, then retry
+            // late hosts or rejected frames while this reveal is still active.
+            for attempt in 0 ..< (presentationGeneration == nil ? 1 : 4) {
+                if let presentationGeneration {
+                    do {
+                        try await Task.sleep(for: .milliseconds(attempt == 0 ? 400 : 140))
+                    } catch { return result }
+                    guard await isIceBarCaptureActive(generation: presentationGeneration) else { return result }
                 }
-                appendMacOS27Crops(
-                    for: stableItems, from: capture, into: &result
-                )
+                guard !Task.isCancelled else { return result }
+                let current = presentationGeneration == nil ? previous : await snapshot()
+                let candidates = capturable.compactMap { original -> MenuBarItem? in
+                    guard let item = current.first(matching: original.tag),
+                          let prior = previous.first(matching: original.tag),
+                          prior.ownerPID == item.ownerPID, prior.bounds == item.bounds else { return nil }
+                    return item
+                }
+                previous = current
+                guard !candidates.isEmpty,
+                      let capture = await ScreenCapture.captureMenuBarDisplayStrip(displayID: displayID),
+                      isPlausibleMacOS27Capture(capture) else { continue }
+                MacOS27GlyphDebug.write(capture.image, name: "strip")
+                let afterCapture = await snapshot()
+                let stable = candidates.filter { item in
+                    guard let after = afterCapture.first(matching: item.tag) else { return false }
+                    return after.ownerPID == item.ownerPID && after.bounds == item.bounds
+                }
+                previous = afterCapture
+                appendMacOS27Crops(for: stable, from: capture, into: &result)
+                if result.images.count == capturable.count { break }
             }
         }
 
@@ -338,24 +324,34 @@ final class MenuBarItemImageCache: ObservableObject {
     /// time so a full menu bar has room for the requested status glyphs.
     @available(macOS 27.0, *)
     @MainActor
-    private func captureIceBarImages(of items: [MenuBarItem], displayID: CGDirectDisplayID) async -> [MenuBarItemTag: CapturedImage] {
-        guard let appState, ScreenCapture.cachedCheckPermissions() else { return [:] }
+    private func captureIceBarImages(of items: [MenuBarItem], displayID: CGDirectDisplayID) async {
+        guard let appState, ScreenCapture.cachedCheckPermissions() else { return }
         let controller = appState.menuBarManager.macOS27Controller
         let generation = controller.interactionGeneration
         let presentation = appState.menuBarManager.iceBarPanel.presentationGeneration
         let owners = Dictionary(grouping: items, by: { $0.sourcePID ?? $0.ownerPID })
-        var captured = [MenuBarItemTag: CapturedImage]()
-        for ownerItems in owners.values {
+        let missing = Set(items.compactMap { item -> pid_t? in
+            guard images[item.tag] == nil else { return nil }
+            let key = MacOS27SavedItemImages.key(for: item, among: appState.itemManager.itemCache.managedItems)
+            guard MacOS27SavedItemImages.image(forKey: key) == nil else { return nil }
+            return item.sourcePID ?? item.ownerPID
+        })
+        // Fill placeholders first. Publish each completed owner immediately
+        // so closing the panel never discards all the earlier valid captures.
+        for owner in owners.keys.sorted(by: { missing.contains($0) && !missing.contains($1) }) {
             guard !Task.isCancelled, isIceBarCaptureActive(generation: presentation),
                   controller.interactionGeneration == generation,
-                  let item = ownerItems.first else { break }
+                  let ownerItems = owners[owner], let item = ownerItems.first else { break }
             await appState.menuBarManager.withImageCaptureReveal(for: item) {
                 let result = await captureMacOS27Images(of: ownerItems, displayID: displayID, presentationGeneration: presentation)
-                captured.merge(result.images) { _, new in new }
+                guard !Task.isCancelled, !result.images.isEmpty,
+                      isIceBarCaptureActive(generation: presentation),
+                      controller.interactionGeneration == generation,
+                      appState.itemManager.itemCache.displayID == displayID else { return }
+                saveMacOS27Images(result.images)
+                mergeImages(result.images, appState: appState)
             }
         }
-        guard isIceBarCaptureActive(generation: presentation), controller.interactionGeneration == generation else { return [:] }
-        return captured
     }
 
     @available(macOS 27.0, *)
@@ -440,6 +436,12 @@ final class MenuBarItemImageCache: ObservableObject {
                 continue
             }
 
+            // System extras can draw flush against their frame (battery).
+            // Application items have a padded hit area on macOS 27.
+            guard item.tag.namespace == .controlCenter || MenuBarGlyphImage.isCompleteCapture(image) else {
+                MacOS27GlyphDebug.log("Rejected incomplete capture for \(item.tag) at \(cropRect)")
+                continue
+            }
             if MacOS27GlyphDebug.isEnabled {
                 MacOS27GlyphDebug.write(image, name: "\(item.tag)-raw")
                 MacOS27GlyphDebug.log("Captured \(item.tag): frame \(bounds), crop \(cropRect), scale \(capture.scale)")
@@ -517,7 +519,8 @@ final class MenuBarItemImageCache: ObservableObject {
                 let sectionItems = appState.menuBarManager.iceBarPanel.currentSection.map {
                     appState.itemManager.itemCache.managedItems(for: $0)
                 } ?? []
-                newImages = await captureIceBarImages(of: sectionItems, displayID: displayID)
+                await captureIceBarImages(of: sectionItems, displayID: displayID)
+                return
             } else {
                 return
             }
@@ -556,9 +559,14 @@ final class MenuBarItemImageCache: ObservableObject {
                 return
             }
         }
+        mergeImages(newImages, appState: appState)
+    }
+
+    @MainActor
+    private func mergeImages(_ newImages: [MenuBarItemTag: CapturedImage], appState: AppState) {
         let validTags = Set(appState.itemManager.itemCache.managedItems.map(\.tag))
         var updatedImages = images.filter { validTags.contains($0.key) }
-        updatedImages.merge(newImages) { old, new in
+        updatedImages.merge(newImages.filter { validTags.contains($0.key) }) { old, new in
             if CapturedImage.isVisuallyEqual(old, new) {
                 return old
             }

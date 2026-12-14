@@ -14,6 +14,36 @@ enum MenuBarGlyphImage {
         let isTemplate: Bool
     }
 
+    /// A status item has padding around its artwork. During reflow, the
+    /// compositor can still be drawing two half icons inside a settled AX
+    /// frame. Reject those captures before replacing a previous good image.
+    static func isCompleteCapture(_ image: CGImage) -> Bool {
+        guard let glyph = make(from: image) else { return false }
+        // make() returns its input unchanged for transparent sources. They
+        // aren't composited menu bar strips and have no known pixel format.
+        guard glyph.image !== image, let data = glyph.image.dataProvider?.data,
+              let bytes = CFDataGetBytePtr(data) else { return false }
+        let width = glyph.image.width
+        let height = glyph.image.height
+        var left = width, right = -1
+        var top = height, bottom = -1
+        for y in 0..<height {
+            let row = bytes.advanced(by: y * glyph.image.bytesPerRow)
+            for x in 0..<width where row[x * 4 + 3] >= 40 {
+                left = min(left, x)
+                right = max(right, x)
+                top = min(top, y)
+                bottom = max(bottom, y)
+            }
+        }
+        guard left <= right, left > 0, right < width - 1,
+              top > 0, bottom < height - 1 else { return false }
+        // Also catch a fragment with a few pixels of background at the
+        // edge. Use the ink bounds so a hollow symbol can pass this check.
+        return abs(left + right + 1 - width) <= max(2, width / 8) &&
+            abs(top + bottom + 1 - height) <= max(2, height / 4)
+    }
+
     static func make(from image: CGImage) -> Result? {
         let width = image.width
         let height = image.height
@@ -148,18 +178,12 @@ enum MenuBarGlyphImage {
             ? coloredCount <= max(3, foregroundCount / 20)
             : chromaticCount * 12 < solidCount
         let peakAlpha = alphas.max() ?? 1
-        // Anything fainter than this is wallpaper left over from an edge that
-        // crosses the crop, not glyph. The remainder is curved so that what
-        // stays keeps soft edges.
-        let noiseFloor = 0.26
+        // Inactive dots and signal bars often have only 30% opacity.
+        let noiseFloor = 0.10
         func cleaned(_ alpha: Double, peak: Double) -> Double {
             let scaled = max(0, alpha - noiseFloor) / max(0.1, peak - noiseFloor)
-            return min(1, pow(min(1, scaled), 1.3))
+            return min(1, scaled)
         }
-        // Compute the glyph's alpha first, then drop faint regions that never
-        // reach full strength. A wallpaper edge crossing the crop survives the
-        // noise floor as a thin, weak streak; the glyph itself always has
-        // solid pixels, so only keep what is connected to one.
         var alphaMap = [Double](repeating: 0, count: width * height)
         for (index, offset) in offsets.enumerated() {
             if isTemplate {
@@ -177,7 +201,16 @@ enum MenuBarGlyphImage {
 
         let strongAlpha = 0.6
         var keep = [Bool](repeating: false, count: alphaMap.count)
-        var stack = (0..<alphaMap.count).filter { alphaMap[$0] >= strongAlpha }
+        // A disconnected dim component can be part of the symbol. Require
+        // local support to distinguish it from thin wallpaper streaks.
+        var stack = alphaMap.indices.filter { index in
+            if alphaMap[index] >= strongAlpha { return true }
+            guard alphaMap[index] >= 0.18, colorContrasts[index] > 0.09,
+                  index >= width, index < alphaMap.count - width,
+                  index % width > 0, index % width < width - 1 else { return false }
+            return alphaMap[index - 1] > 0.12 && alphaMap[index + 1] > 0.12 &&
+                alphaMap[index - width] > 0.12 && alphaMap[index + width] > 0.12
+        }
         for index in stack {
             keep[index] = true
         }

@@ -27,8 +27,51 @@ struct MenuBarGlyphImageTests {
         print("PASS: \(message)")
     }
 
+    static func capture(scale: Int, marks: [(CGRect, CGFloat)]) -> CGImage {
+        let context = CGContext(data: nil, width: 34 * scale, height: 24 * scale, bitsPerComponent: 8,
+                                bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        context.setFillColor(CGColor(gray: 0.4, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 34, height: 24))
+        for (rect, opacity) in marks {
+            context.setFillColor(CGColor(gray: 1, alpha: opacity))
+            context.fill(rect)
+        }
+        return context.makeImage()!
+    }
+
+    static func testCaptureIntegrity(scale: Int) {
+        let middle = CGRect(x: 10, y: 5, width: 14, height: 14)
+        let edge = CGRect(x: 0, y: 6, width: 5, height: 12)
+        func valid(_ rects: [CGRect]) -> Bool {
+            MenuBarGlyphImage.isCompleteCapture(capture(scale: scale, marks: rects.map { ($0, 1) }))
+        }
+        check(valid([middle]), "a complete centered icon is accepted at \(scale)x")
+        check(!valid([edge]), "a clipped fragment is rejected")
+        check(!valid([edge, edge.offsetBy(dx: 29, dy: 0)]), "two half icons cannot pass as a centered glyph")
+        check(!valid([edge, middle]), "a neighboring fragment invalidates the crop")
+        check(!valid([middle.offsetBy(dx: 6, dy: 0)]), "moving ink inside a stationary AX frame is rejected")
+        check(!valid([middle.offsetBy(dx: 0, dy: -5)]), "vertically clipped art is rejected")
+        check(!valid([]), "blank artwork cannot replace a known-good capture")
+        check(valid([CGRect(x: 16, y: 4, width: 2, height: 16)]), "a narrow centered symbol survives")
+
+        let dots = capture(scale: scale, marks: [
+            (CGRect(x: 10, y: 10, width: 4, height: 4), 0.3),
+            (CGRect(x: 20, y: 10, width: 4, height: 4), 1),
+        ])
+        let glyph = MenuBarGlyphImage.make(from: dots)!
+        let data = [UInt8](glyph.image.dataProvider!.data! as Data)
+        func alpha(_ x: Int) -> UInt8 { data[(12 * scale * glyph.image.width + x * scale) * 4 + 3] }
+        check(alpha(12) > 40 && alpha(12) < alpha(22), "dim detached status marks retain their lower opacity")
+        check(alpha(17) == 0, "space between detached marks stays clear")
+        check(MenuBarGlyphImage.isCompleteCapture(dots), "a two-tone status glyph is complete")
+    }
+
     static func main() {
         setbuf(stdout, nil)
+        testCaptureIntegrity(scale: 1)
+        testCaptureIntegrity(scale: 2)
         for background: CGFloat in [0.12, 0.35, 0.8, 0.95] {
             let result = MenuBarGlyphImage.make(from: makeImage(background: background))!
             check(result.isTemplate, "monochrome glyph is a template on background \(background)")

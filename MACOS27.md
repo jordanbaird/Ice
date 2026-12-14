@@ -70,9 +70,10 @@ draws them.
 **Thumbnails.** Other apps' status item images aren't available through any
 API. One Retina screenshot of the menu bar strip is cropped using each item's
 container frame. The menu bar is translucent, so the background is estimated at
-the top and bottom of every column and blended between them; a glyph counts as
-colored only when its own pixels carry chroma, and anything too faint, or not
-connected to a solid part of the glyph, is dropped. A raw crop is never shown.
+the top and bottom of every column and blended between them. Dim dots and
+signal bars can be separate from the brighter parts of an icon. The extractor
+keeps those details when nearby pixels support them while filtering out faint
+background streaks. A raw crop is never shown.
 
 Concealed items aren't drawn, so pictures are taken just before concealing,
 whenever items are revealed, and by a photo pass that runs once per launch: it
@@ -161,11 +162,14 @@ icons when screen recording is unavailable.
 The Ice Bar displays captured status-item glyphs. Screen Recording is required
 for those images. Opening the bar starts a refresh, and the existing three-second
 image-cache timer refreshes it while it remains open. In app-hiding mode, Ice
-temporarily reveals one owner at a time, waits for stable AX geometry, captures
-the menu bar strip, and restores the latest requested visibility. This can
-briefly make that owner's icons visible in the native menu bar. Closing the bar
-or opening Layout invalidates the pending capture. A failed capture keeps the
-last real glyph, or an app-name placeholder if no capture exists.
+temporarily reveals one owner at a time and waits for the menu bar animation.
+It checks the native item position on the target display before and after
+capturing the strip. Apps can briefly appear in the native menu bar during
+this process. Ice prioritizes missing images and publishes each owner's
+completed captures immediately. It rejects application crops with cut edges
+or strongly off-center artwork and checks older saved images on first use.
+Closing the bar or opening Layout invalidates the pending capture. A failed
+capture keeps the last valid glyph or an app-name placeholder.
 
 This is a private API and can change between macOS versions. Notification
 Center may be unavailable while the assertion is active. Turning the option

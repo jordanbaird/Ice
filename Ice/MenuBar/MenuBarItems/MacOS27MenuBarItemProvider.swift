@@ -191,7 +191,8 @@ enum MacOS27MenuBarItemProvider {
     /// are enough to refresh drag bounds and verify adjacency.
     static func menuBarItems(
         sourcePIDs: Set<pid_t>,
-        namespaces: Set<MenuBarItemTag.Namespace> = []
+        namespaces: Set<MenuBarItemTag.Namespace> = [],
+        captureDisplayID: CGDirectDisplayID? = nil
     ) -> [MenuBarItem] {
         operationLock.lock()
         defer { operationLock.unlock() }
@@ -225,7 +226,8 @@ enum MacOS27MenuBarItemProvider {
         return menuBarItems(
             from: Array(applicationsByPID.values),
             displayBounds: nil,
-            includeSupplementaryMetadata: false
+            includeSupplementaryMetadata: false,
+            captureDisplayID: captureDisplayID
         )
     }
 
@@ -286,14 +288,21 @@ enum MacOS27MenuBarItemProvider {
 
     /// Replaces each item's frame with the one MenuBarAgent drew it at, and
     /// marks the items it isn't drawing at all.
-    private static func applyingAgentGeometry(to items: [MenuBarItem], rawItems: [RawItem]) -> [MenuBarItem] {
+    private static func applyingAgentGeometry(
+        to items: [MenuBarItem], rawItems: [RawItem], captureDisplayID: CGDirectDisplayID? = nil
+    ) -> [MenuBarItem] {
         let geometry = agentGeometry()
-        guard !geometry.framesByOwner.isEmpty else { return items }
+        guard !geometry.framesByOwner.isEmpty else { return captureDisplayID == nil ? items : [] }
+        let display = captureDisplayID.map(CGDisplayBounds)
+        let hosts = geometry.hostedItems.filter { host in
+            guard let display else { return true }
+            return display.contains(CGPoint(x: host.frame.midX, y: host.frame.midY))
+        }
 
         var frameByTag = [MenuBarItemTag: CGRect]()
         for item in items {
             let owner = item.sourcePID ?? item.ownerPID
-            let candidates = geometry.hostedItems.filter { $0.owner == owner }
+            let candidates = hosts.filter { $0.owner == owner }
             let raw = rawItems.filter {
                 $0.ownerPID == owner && $0.namespace == item.tag.namespace && $0.identityTitle == item.tag.title
             }.sorted { $0.bounds.minX < $1.bounds.minX }
@@ -313,8 +322,20 @@ enum MacOS27MenuBarItemProvider {
         }
         let allFrames = Array(frameByTag.values)
 
-        return items.map { item in
-            guard let frame = frameByTag[item.tag] else { return item }
+        return items.compactMap { item in
+            // AXExtrasMenuBar can keep an old frame while a hidden app has
+            // no host at all. Never use that frame as a screenshot target.
+            guard let frame = frameByTag[item.tag] else {
+                return captureDisplayID == nil || item.tag.namespace == .controlCenter ? item : nil
+            }
+            if captureDisplayID != nil {
+                // Targeted owner reads omit the neighboring applications.
+                // Check their native containers too, including exact overlaps.
+                let owner = item.sourcePID ?? item.ownerPID
+                guard !hosts.contains(where: {
+                    $0.owner != owner && $0.frame.intersection(frame).width > 6
+                }) else { return nil }
+            }
             let overlapsOverflow = geometry.overflowFrames.contains { $0.intersects(frame) }
             let overlapsOther = allFrames.contains { other in
                 other != frame && other.intersection(frame).width > 6
@@ -344,7 +365,8 @@ enum MacOS27MenuBarItemProvider {
     private static func menuBarItems(
         from runningApplications: [NSRunningApplication],
         displayBounds: CGRect?,
-        includeSupplementaryMetadata: Bool
+        includeSupplementaryMetadata: Bool,
+        captureDisplayID: CGDirectDisplayID? = nil
     ) -> [MenuBarItem] {
         var rawItems = [RawItem]()
         let menuBarFrames = AXHelpers.performOnMain {
@@ -369,7 +391,9 @@ enum MacOS27MenuBarItemProvider {
         }
 
         let assembled = assemble(rawItems)
-        return AXHelpers.performOnMain { applyingAgentGeometry(to: assembled, rawItems: rawItems) }
+        return AXHelpers.performOnMain {
+            applyingAgentGeometry(to: assembled, rawItems: rawItems, captureDisplayID: captureDisplayID)
+        }
     }
 
     /// A grace-period expiry is not enough to remove a retained tile: confirm

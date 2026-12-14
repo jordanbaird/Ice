@@ -76,7 +76,9 @@ enum MacOS27SavedItemImages {
         }
         guard
             let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-            let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
+            // Older builds could save two neighboring fragments mid-animation.
+            MenuBarGlyphImage.isCompleteCapture(cgImage)
         else {
             missing.insert(key)
             return nil

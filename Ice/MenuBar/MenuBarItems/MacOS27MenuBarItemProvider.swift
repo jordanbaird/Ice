@@ -386,13 +386,21 @@ enum MacOS27MenuBarItemProvider {
 
         for runningApp in runningApplications {
             rawItems.append(contentsOf: AXHelpers.performOnMain {
-                Self.rawItems(
+                let includeConcealed = applicationInventory && isExternalApp(runningApp)
+                let items = Self.rawItems(
                     from: runningApp,
                     displayBounds: displayBounds,
                     menuBarFrames: menuBarFrames,
                     includeSupplementaryMetadata: includeSupplementaryMetadata,
-                    includingOffscreenItems: applicationInventory && isExternalApp(runningApp)
+                    includingOffscreenItems: includeConcealed
                 ).items
+                guard includeConcealed else { return items }
+                return MacOS27ApplicationLayout.inventory(items) { item in
+                    MacOS27ItemSnapshotGeometry.includes(
+                        frame: item.bounds, menuBarFrames: menuBarFrames,
+                        maxItemHeight: maxItemHeight, includingOffscreenItems: false
+                    )
+                }
             })
         }
 

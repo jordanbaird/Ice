@@ -419,6 +419,12 @@ final class MacOS27MenuBarController {
         applicationBundleIdentifier(for: item) ?? "system:\(item.tag.persistentIdentifier)"
     }
 
+    /// Use the same units for rendering, section counts and keyboard moves.
+    func layoutTiles(_ items: [MenuBarItem]) -> [MenuBarItem] {
+        guard usesAppHiding else { return items }
+        return MacOS27ApplicationLayout.tiles(items, group: applicationGroup, isDrawn: { $0.isOnScreen })
+    }
+
     /// Keep the editor and Ice Bar on the same inventory. An empty AX read
     /// after concealment is not evidence that the application has quit.
     private func makeApplicationCache(

@@ -29,6 +29,25 @@ enum MacOS27ApplicationLayoutTests {
         let wifi = Item(bundle: "system:wifi", tag: "wireless")
         let initial = [chat, sync, left, right, wifi]
         let tags = initial.map(\.tag)
+        let mirror = Item(bundle: "chat", tag: "off-bar replica")
+        let variants = MacOS27ApplicationLayout.inventory([mirror, chat]) { $0.tag == chat.tag }
+        check(variants.map(\.tag) == [chat.tag], "prefer the normal presentation over an off-bar mirror")
+        let concealed = MacOS27ApplicationLayout.inventory([left, right]) { _ in false }
+        check(concealed.map(\.tag) == ["cpu", "memory"], "keep distinct buttons of an entirely concealed app")
+        let visible = MacOS27ApplicationLayout.inventory([left, right]) { _ in true }
+        check(visible.map(\.tag) == ["cpu", "memory"], "retain both native buttons for capture")
+        func tiles(_ items: [Item], drawn: Set<String> = []) -> [String] {
+            MacOS27ApplicationLayout.tiles(items, group: { $0.bundle }, isDrawn: { drawn.contains($0.tag) }).map(\.tag)
+        }
+        check(tiles([mirror, sync, chat, wifi], drawn: ["messages"]) == ["messages", "syncing", "wireless"],
+              "prefer the drawn button without shifting the app past a neighbor")
+        check(tiles([chat, mirror, sync]) == ["messages", "syncing"],
+              "keep a single tile after a second presentation is hidden")
+        let input = Item(bundle: "system:input", tag: "keyboard")
+        check(tiles([left, right, input, wifi]) == ["cpu", "keyboard", "wireless"],
+              "show one draggable app and keep each system item separate")
+        check(tiles([chat, sync, wifi]) == tiles([chat, mirror, sync, wifi], drawn: ["messages"]),
+              "a host appearing after a drop does not change the next drag target")
         check(refresh(initial) == tags, "seed order from the initial inventory")
         check(refresh([wifi, left, right]) == tags, "partial Layout reads keep running apps in place")
         check(refresh([wifi]) == tags, "a second omission does not retire hidden apps")

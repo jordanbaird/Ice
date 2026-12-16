@@ -13,6 +13,33 @@ struct MacOS27ApplicationLayout {
         self.order = order.filter { seen.insert($0).inserted }
     }
 
+    /// A visible app can publish a second, off-bar presentation with a
+    /// different AX identity. Only use the off-bar list as a fallback when
+    /// the owner has no normal menu-bar presentation.
+    static func inventory<Item>(_ items: [Item], isOnBar: (Item) -> Bool) -> [Item] {
+        let onBar = items.filter(isOnBar)
+        return onBar.isEmpty ? items : onBar
+    }
+
+    /// Layout edits one app at a time, even when that app owns several
+    /// buttons. Keep the complete item list for Ice Bar and native actions.
+    static func tiles<Item>(
+        _ items: [Item], group: (Item) -> String, isDrawn: (Item) -> Bool
+    ) -> [Item] {
+        var tiles = [Item]()
+        var indices = [String: Int]()
+        for item in items {
+            let key = group(item)
+            if let index = indices[key] {
+                if isDrawn(item), !isDrawn(tiles[index]) { tiles[index] = item }
+            } else {
+                indices[key] = tiles.count
+                tiles.append(item)
+            }
+        }
+        return tiles
+    }
+
     /// A scan can include only a subset of the owners during native overflow.
     /// A fresh group replaces its old status labels as a unit. An omitted
     /// group survives while its original process is still running.

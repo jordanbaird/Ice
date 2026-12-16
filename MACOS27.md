@@ -153,14 +153,17 @@ visibility assertion to remove hidden applications from the native menu bar.
 This prevents those hidden apps from creating a system `«` overflow group.
 Visible items can still overflow when they exceed the available menu bar space.
 
-In this mode, Layout keeps the current visibility in effect. Dragging an
-application moves all of its icons together and immediately updates visibility.
+In this mode, Layout keeps the current visibility in effect. Each app has
+one draggable tile even when macOS publishes multiple presentations of the
+same button. Dragging an application moves all of its icons together and
+immediately updates visibility. Ice Bar retains individual status buttons.
 Ice saves the section and position by bundle identifier. The order applies to
 Layout and the Ice Bar. macOS controls the physical menu bar order and system
 items. New apps without a previous assignment start in Visible.
 
-Layout reads offscreen status items and checks MenuBarAgent for owners missing
-from the app scan. A missing owner keeps its last items while the same process
+Layout uses offscreen status items when an app publishes no on-bar buttons
+and checks MenuBarAgent for owners missing from the app scan. A missing
+owner keeps its last items while the same process
 is running. When the owner publishes items again, the new set replaces the old
 one so changing status labels do not create extra tiles. Layout uses saved
 status glyphs when available and works with Accessibility alone.

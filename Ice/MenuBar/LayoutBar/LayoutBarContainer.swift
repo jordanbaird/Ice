@@ -169,7 +169,7 @@ final class LayoutBarContainer: NSView {
         }
         var newViews = [LayoutBarItemView]()
         var seenTags = Set<MenuBarItemTag>()
-        for item in items {
+        for item in appState.menuBarManager.macOS27Controller.layoutTiles(items) {
             guard seenTags.insert(item.tag).inserted else { continue }
             if let existingView = arrangedViews.first(where: { $0.item.tag == item.tag }) {
                 existingView.update(item: item)

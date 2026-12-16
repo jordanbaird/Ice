@@ -320,14 +320,15 @@ final class LayoutBarItemView: NSView {
                 return
             }
 
-            let items = appState.itemManager.itemCache[address.section]
-            let targetIndex = (address.index + requestedOffset).clamped(
+            let items = appState.menuBarManager.macOS27Controller.layoutTiles(appState.itemManager.itemCache[address.section])
+            guard let sourceIndex = items.firstIndex(matching: itemTag) else { return }
+            let targetIndex = (sourceIndex + requestedOffset).clamped(
                 to: items.startIndex ... max(items.startIndex, items.endIndex - 1)
             )
-            guard targetIndex != address.index else { return }
+            guard targetIndex != sourceIndex else { return }
 
-            let freshItem = items[address.index]
-            let destination: MenuBarItemManager.MoveDestination = targetIndex < address.index
+            let freshItem = items[sourceIndex]
+            let destination: MenuBarItemManager.MoveDestination = targetIndex < sourceIndex
                 ? .leftOfItem(items[targetIndex])
                 : .rightOfItem(items[targetIndex])
             do {

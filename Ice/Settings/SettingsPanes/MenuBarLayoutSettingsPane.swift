@@ -193,7 +193,7 @@ struct MenuBarLayoutSettingsPane: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Text(itemManager.itemCache[name].count.formatted())
+                        Text(appState.menuBarManager.macOS27Controller.layoutTiles(itemManager.itemCache[name]).count.formatted())
                             .font(.system(size: 11, weight: .medium).monospacedDigit())
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 8)

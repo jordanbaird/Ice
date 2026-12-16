@@ -27,14 +27,28 @@ struct AdvancedSettingsPane: View {
         IceForm {
             IceSection("Menu Bar Sections") {
                 enableAlwaysHiddenSection
-                showAllSectionsOnUserDrag
-                sectionDividerStyle
+                if #available(macOS 27.0, *) {
+                    Toggle("Hide apps without system overflow (experimental)", isOn: $settings.hideAppsWithoutOverflow)
+                        .disabled(!MacOS27AppHiding.isAvailable)
+                        .annotation {
+                            Text("Uses a private macOS interface to hide all icons of an app together. Hidden apps stay out of the system « menu. System icons remain managed by macOS. Notification Center may be unavailable while items are hidden. Turn this off to restore normal system behavior.")
+                        }
+                    if let error = menuBarManager.experimentalHidingError {
+                        Text(error).foregroundStyle(.red)
+                    }
+                }
+                if #unavailable(macOS 27.0) {
+                    showAllSectionsOnUserDrag
+                    sectionDividerStyle
+                }
             }
-            IceSection("Other") {
-                hideApplicationMenus
-                enableSecondaryContextMenu
-                showOnHoverDelay
-                tempShowInterval
+            if #unavailable(macOS 27.0) {
+                IceSection("Other") {
+                    hideApplicationMenus
+                    enableSecondaryContextMenu
+                    showOnHoverDelay
+                    tempShowInterval
+                }
             }
             IceSection("Permissions") {
                 allPermissions

@@ -143,6 +143,10 @@ extension Defaults {
         case customIceIconIsTemplate = "CustomIceIconIsTemplate"
         case useIceBar = "UseIceBar"
         case iceBarLocation = "IceBarLocation"
+        case iceBarBackgroundOpacity = "IceBarBackgroundOpacity"
+        case iceBarItemSpacing = "IceBarItemSpacing"
+        case iceBarGlassDarkness = "IceBarGlassDarkness"
+        case iceBarBackgroundTransparency = "IceBarBackgroundTransparency"
         case showOnClick = "ShowOnClick"
         case showOnHover = "ShowOnHover"
         case showOnScroll = "ShowOnScroll"
@@ -156,6 +160,7 @@ extension Defaults {
 
         // MARK: Advanced Settings
         case enableAlwaysHiddenSection = "EnableAlwaysHiddenSection"
+        case hideAppsWithoutOverflow = "HideAppsWithoutOverflow"
         case showAllSectionsOnUserDrag = "ShowAllSectionsOnUserDrag"
         case sectionDividerStyle = "SectionDividerStyle"
         case hideApplicationMenus = "HideApplicationMenus"

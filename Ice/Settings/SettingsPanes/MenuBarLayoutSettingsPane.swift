@@ -216,7 +216,8 @@ struct MenuBarLayoutSettingsPane: View {
 
     private func sectionDescription(_ section: MenuBarSection.Name) -> LocalizedStringKey {
         switch section {
-        case .visible: "Always within reach, to the right of Ice."
+        case .visible: appState.settings.advanced.hideAppsWithoutOverflow
+            ? "Shown in the menu bar when space allows." : "Always within reach, to the right of Ice."
         case .hidden: "Click Ice to show or hide these items."
         case .alwaysHidden: "Kept out of the way until you choose to reveal them."
         }

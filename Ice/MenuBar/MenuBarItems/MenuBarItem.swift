@@ -319,10 +319,14 @@ extension MenuBarItem {
     ///     items across all available displays.
     ///   - option: Options that filter the returned list. Pass an empty option set
     ///     to return all available menu bar items.
-    static func getMenuBarItems(on display: CGDirectDisplayID? = nil, option: ListOption) async -> [MenuBarItem] {
+    static func getMenuBarItems(
+        on display: CGDirectDisplayID? = nil, option: ListOption, applicationInventory: Bool = false
+    ) async -> [MenuBarItem] {
         if #available(macOS 27.0, *) {
             return await Task.detached(priority: .userInitiated) {
-                MacOS27MenuBarItemProvider.menuBarItems(on: display, option: option)
+                MacOS27MenuBarItemProvider.menuBarItems(
+                    on: display, option: option, applicationInventory: applicationInventory
+                )
             }.value
         } else if #available(macOS 26.0, *) {
             return await getMenuBarItemsExperimental(on: display, option: option)

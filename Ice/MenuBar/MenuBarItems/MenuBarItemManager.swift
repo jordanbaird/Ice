@@ -544,6 +544,7 @@ extension MenuBarItemManager {
             }
 
             let displayID = Bridging.getActiveMenuBarDisplayID()
+            let appLayout = appState?.settings.advanced.hideAppsWithoutOverflow == true
             var items: [MenuBarItem]
             if
                 #available(macOS 27.0, *),
@@ -561,18 +562,19 @@ extension MenuBarItemManager {
                 let (sourcePIDs, namespaces) = controller.ownersForLayoutRefresh()
                 if sourcePIDs.isEmpty && namespaces.isEmpty {
                     // Settings can restore directly into Layout at launch.
-                    items = await MenuBarItem.getMenuBarItems(option: .activeSpace)
+                    items = await MenuBarItem.getMenuBarItems(option: .activeSpace, applicationInventory: appLayout)
                 } else {
                     let targetedItems = await Task.detached(priority: .userInitiated) {
                         MacOS27MenuBarItemProvider.menuBarItems(
                             sourcePIDs: sourcePIDs,
-                            namespaces: namespaces
+                            namespaces: namespaces,
+                            applicationInventory: appLayout
                         )
                     }.value
                     items = targetedItems.isEmpty ? knownItems : targetedItems
                 }
             } else {
-                items = await MenuBarItem.getMenuBarItems(option: .activeSpace)
+                items = await MenuBarItem.getMenuBarItems(option: .activeSpace, applicationInventory: appLayout)
             }
 
             guard !Task.isCancelled else { return }
@@ -581,21 +583,24 @@ extension MenuBarItemManager {
             guard !Task.isCancelled else { return }
 
             if #available(macOS 27.0, *) {
+                guard let appState, appLayout == appState.settings.advanced.hideAppsWithoutOverflow else { return }
+                let controller = appState.menuBarManager.macOS27Controller
+                controller.usesAppHiding = appLayout
                 let managedItems = items.filter { item in
                     guard item.canBeHidden, !item.isSystemClone else { return false }
                     return !item.isControlItem
                 }
-                let updatedCache = appState?.menuBarManager.macOS27Controller.makeCache(
+                let updatedCache = controller.makeCache(
                     liveItems: managedItems,
                     sourceItems: items,
                     displayID: displayID
-                ) ?? ItemCache(displayID: displayID)
+                )
                 let cacheToPublish = macOS27DesiredCache ?? macOS27ProjectedCache ?? updatedCache
                 if itemCache != cacheToPublish {
                     itemCache = cacheToPublish
                     logger.debug("Updated macOS 27 assignment-backed menu bar item cache")
                 }
-                appState?.menuBarManager.syncNativeVisibility()
+                appState.menuBarManager.syncNativeVisibility()
                 return
             }
 
@@ -2432,15 +2437,14 @@ extension MenuBarItemManager {
 
         if #available(macOS 27.0, *), appState.settings.advanced.hideAppsWithoutOverflow {
             let controller = appState.menuBarManager.macOS27Controller
-            guard controller.applicationBundleIdentifier(for: item) != nil else {
+            guard let section = requiredSection ?? itemCache.address(for: destination.targetItem.tag)?.section,
+                  let updated = controller.assignApplication(
+                    of: item, to: section, relativeTo: destination, currentCache: itemCache
+                  ) else {
                 throw EventError.itemNotMovable(item)
             }
-            let section = controller.move(item: item, to: destination, currentCache: itemCache,
-                                          requiredSection: requiredSection)
-            guard controller.assignApplication(of: item, to: section, currentCache: itemCache) else {
-                throw EventError.itemNotMovable(item)
-            }
-            await cacheItemsRegardless()
+            itemCache = updated
+            appState.menuBarManager.syncNativeVisibility()
             return
         }
 
@@ -2650,10 +2654,13 @@ extension MenuBarItemManager {
         }
         if appState.settings.advanced.hideAppsWithoutOverflow {
             let controller = appState.menuBarManager.macOS27Controller
-            guard controller.assignApplication(of: item, to: section, currentCache: itemCache) else {
+            guard let updated = controller.assignApplication(
+                of: item, to: section, relativeTo: nil, currentCache: itemCache
+            ) else {
                 throw EventError.itemNotMovable(item)
             }
-            await cacheItemsRegardless()
+            itemCache = updated
+            appState.menuBarManager.syncNativeVisibility()
             return
         }
         enqueueMacOS27Move(item: item, toSection: section)

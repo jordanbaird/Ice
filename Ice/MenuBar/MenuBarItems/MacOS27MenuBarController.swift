@@ -20,7 +20,11 @@ final class MacOS27MenuBarController {
     // button is the permanent toggle and must never be assigned to a section.
     private static let defaultsKey = "MacOS27MenuBarController.layout.v3"
     private static let applicationSectionsKey = "MacOS27AppHiding.sections"
+    private static let applicationOrderKey = "MacOS27AppHiding.order"
     private var applicationSections = [String: MenuBarSection.Name]()
+    private var applicationLayout = MacOS27ApplicationLayout(
+        order: UserDefaults.standard.stringArray(forKey: MacOS27MenuBarController.applicationOrderKey) ?? []
+    )
 
     private let logger = Logger(category: "MacOS27MenuBarController")
     private var layout: StoredLayout
@@ -73,7 +77,16 @@ final class MacOS27MenuBarController {
     var isConcealingItems = false
     /// Experimental app hiding uses saved section assignments, independent of
     /// the status items' positions in the native overflow layout.
-    var usesAppHiding = false
+    var usesAppHiding = false {
+        didSet {
+            guard usesAppHiding != oldValue else { return }
+            // Native spacer snapshots cannot identify an app's current
+            // items after an interval in the other visibility mode.
+            snapshots.removeAll()
+            knownBundleIdentifiers.removeAll()
+            missingItemGrace = MacOS27MissingItemGrace()
+        }
+    }
 
     init() {
         if let data = UserDefaults.standard.data(forKey: Self.applicationSectionsKey),
@@ -104,24 +117,15 @@ final class MacOS27MenuBarController {
         displayID: CGDirectDisplayID?
     ) -> MenuBarItemManager.ItemCache {
         precondition(Thread.isMainThread)
+        lastLiveItems = liveItems
+        lastSourceItems = sourceItems
+        layoutOwners.observe(owners(of: sourceItems))
+        if usesAppHiding {
+            return makeApplicationCache(liveItems: liveItems, displayID: displayID)
+        }
         migrateTextInputIdentityIfNeeded(in: liveItems)
         seedUnassignedItems(liveItems, using: sourceItems)
-        if usesAppHiding {
-            // Runtime AX identities change after a relaunch. App hiding is
-            // bundle-scoped, so persist and restore that scope independently.
-            let applications = Dictionary(grouping: liveItems, by: applicationBundleIdentifier)
-            for (bundle, items) in applications {
-                guard let bundle else { continue }
-                let assigned = items.compactMap { layout.assignments[$0.tag.persistentIdentifier] }
-                let section = applicationSections[bundle] ??
-                    (assigned.contains(.alwaysHidden) ? .alwaysHidden : assigned.contains(.hidden) ? .hidden : .visible)
-                applicationSections[bundle] = section
-                for item in items { layout.assignments[item.tag.persistentIdentifier] = section }
-            }
-            persistApplicationSections()
-        }
         if
-            !usesAppHiding,
             !isReorderInProgress,
             let iceItem = sourceItems.first(matching: .visibleControlItem)
         {
@@ -146,10 +150,6 @@ final class MacOS27MenuBarController {
                 }
             }
         }
-        lastLiveItems = liveItems
-        lastSourceItems = sourceItems
-        layoutOwners.observe(owners(of: sourceItems))
-
         for item in sourceItems {
             let identifier = item.tag.persistentIdentifier
             if let bundleIdentifier = bundleIdentifier(for: item) {
@@ -223,7 +223,7 @@ final class MacOS27MenuBarController {
             }
             let sectionItems: [MenuBarItem]
 
-            if usesAppHiding || sectionsWithPendingMove.contains(section) {
+            if sectionsWithPendingMove.contains(section) {
                 let savedIndices = Dictionary(
                     uniqueKeysWithValues: savedOrder.enumerated().map { ($0.element, $0.offset) }
                 )
@@ -415,20 +415,79 @@ final class MacOS27MenuBarController {
         return bundle
     }
 
-    func assignApplication(of item: MenuBarItem, to section: MenuBarSection.Name,
-                           currentCache: MenuBarItemManager.ItemCache) -> Bool {
-        guard let bundle = applicationBundleIdentifier(for: item) else { return false }
-        applicationSections[bundle] = section
-        persistApplicationSections()
-        let siblings = knownItemsForReordering().filter { applicationBundleIdentifier(for: $0) == bundle }
-        for sibling in siblings {
-            move(item: sibling, to: section, currentCache: currentCache)
+    private func applicationGroup(for item: MenuBarItem) -> String {
+        applicationBundleIdentifier(for: item) ?? "system:\(item.tag.persistentIdentifier)"
+    }
+
+    /// Keep the editor and Ice Bar on the same inventory. An empty AX read
+    /// after concealment is not evidence that the application has quit.
+    private func makeApplicationCache(
+        liveItems: [MenuBarItem], displayID: CGDirectDisplayID?
+    ) -> MenuBarItemManager.ItemCache {
+        let running = Dictionary(
+            NSWorkspace.shared.runningApplications.compactMap { app -> (pid_t, String)? in
+                guard !app.isTerminated, let bundle = app.bundleIdentifier else { return nil }
+                return (app.processIdentifier, bundle)
+            }, uniquingKeysWith: { first, _ in first }
+        )
+        lastManagedItems = applicationLayout.reconcile(
+            previous: lastManagedItems, live: liveItems,
+            group: applicationGroup, identity: { $0.tag },
+            retainMissing: { item in
+                guard let bundle = self.bundleIdentifier(for: item),
+                      running[item.sourcePID ?? item.ownerPID] == bundle else { return false }
+                return self.applicationBundleIdentifier(for: item) != nil || self.isLayoutEditing
+            }
+        )
+        for item in lastManagedItems {
+            guard let bundle = applicationBundleIdentifier(for: item),
+                  applicationSections[bundle] == nil else { continue }
+            // Import a previously explicit assignment once. New apps stay
+            // visible regardless of the location macOS gives them in overflow.
+            applicationSections[bundle] = layout.assignments[item.tag.persistentIdentifier] ?? .visible
         }
-        completePendingMove()
-        return true
+        persistApplicationSections()
+        return applicationCache(displayID: displayID)
+    }
+
+    private func applicationCache(displayID: CGDirectDisplayID?) -> MenuBarItemManager.ItemCache {
+        var cache = MenuBarItemManager.ItemCache(displayID: displayID)
+        let groups = Dictionary(grouping: lastManagedItems, by: applicationGroup)
+        for key in applicationLayout.order {
+            guard let items = groups[key] else { continue }
+            cache[applicationSections[key] ?? .visible].append(contentsOf: items)
+        }
+        return cache
+    }
+
+    func assignedBundles(in section: MenuBarSection.Name) -> Set<String> {
+        Set(applicationSections.compactMap { $0.value == section ? $0.key : nil })
+    }
+
+    func assignApplication(
+        of item: MenuBarItem, to section: MenuBarSection.Name,
+        relativeTo destination: MenuBarItemManager.MoveDestination?,
+        currentCache: MenuBarItemManager.ItemCache
+    ) -> MenuBarItemManager.ItemCache? {
+        guard let bundle = applicationBundleIdentifier(for: item),
+              currentCache.address(for: item.tag) != nil else { return nil }
+        let target = destination.map { applicationGroup(for: $0.targetItem) }
+        let after: Bool
+        switch destination {
+        case .leftOfItem: after = false
+        case .rightOfItem: after = true
+        case nil: after = section != .visible
+        }
+        applicationSections[bundle] = section
+        applicationLayout.move(bundle, relativeTo: target, after: after)
+        persistApplicationSections()
+        return applicationCache(displayID: currentCache.displayID)
     }
 
     private func persistApplicationSections() {
+        if UserDefaults.standard.stringArray(forKey: Self.applicationOrderKey) != applicationLayout.order {
+            UserDefaults.standard.set(applicationLayout.order, forKey: Self.applicationOrderKey)
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         guard let data = try? encoder.encode(applicationSections),

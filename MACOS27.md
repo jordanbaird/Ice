@@ -27,13 +27,13 @@ with additional hardening. Every macOS 27 path is gated on
   app-menu hiding are disabled on macOS 27.
 - Without the Ice Bar, hidden items move into Apple's native overflow (the «
   button), so they are still reachable from there.
-- Items that macOS keeps in its own overflow aren't drawn anywhere, so they can
-  only be photographed while the menu bar has room for them. Until then the Ice
-  Bar shows their app's icon. macOS overflows the group as a whole: it draws
-  none of those items unless all of them fit.
+- Items in native overflow can only be photographed while the menu bar has
+  room for them. Until then the Ice Bar uses their last valid capture or
+  displays the application name.
 - Clock, Control Center and other items hosted by `MenuBarAgent` can't be
   dragged from the Layout editor. You can still Command-drag them yourself.
-- Opening the Layout editor shows every item until you leave it.
+- The default spacer mode reveals all items for native moves during editing.
+  The experimental app-hiding mode keeps the current visibility in effect.
 
 ## How it works
 
@@ -141,6 +141,8 @@ xcrun swiftc -O Ice/MenuBar/LayoutBar/MenuBarGlyphImage.swift \
   Tests/MenuBarGlyphImageTests.swift -o /tmp/ice-glyph-image-tests && /tmp/ice-glyph-image-tests
 xcrun swiftc -O Ice/MenuBar/MenuBarItems/MacOS27HostedGeometry.swift \
   Tests/MacOS27HostedGeometryTests.swift -o /tmp/ice-hosted-geometry-tests && /tmp/ice-hosted-geometry-tests
+xcrun swiftc -O Ice/MenuBar/MenuBarItems/MacOS27ApplicationLayout.swift \
+  Tests/MacOS27ApplicationLayoutTests.swift -o /tmp/ice-app-layout-tests && /tmp/ice-app-layout-tests
 ```
 
 ## Experimental hiding without native overflow
@@ -151,13 +153,17 @@ visibility assertion to remove hidden applications from the native menu bar.
 This prevents those hidden apps from creating a system `«` overflow group.
 Visible items can still overflow when they exceed the available menu bar space.
 
-In this mode, Layout edits assign an entire application to a section. All of
-that app's icons move together in Ice's layout. Assignments are persisted by
-bundle identifier so they survive changes to process-local AX identities after
-a relaunch. The Layout editor temporarily releases hiding while it is open.
-Native physical item order is preserved. System items remain under macOS control.
-The macOS 27 Layout editor works with Accessibility alone and displays application
-icons when screen recording is unavailable.
+In this mode, Layout keeps the current visibility in effect. Dragging an
+application moves all of its icons together and immediately updates visibility.
+Ice saves the section and position by bundle identifier. The order applies to
+Layout and the Ice Bar. macOS controls the physical menu bar order and system
+items. New apps without a previous assignment start in Visible.
+
+Layout reads offscreen status items and checks MenuBarAgent for owners missing
+from the app scan. A missing owner keeps its last items while the same process
+is running. When the owner publishes items again, the new set replaces the old
+one so changing status labels do not create extra tiles. Layout uses saved
+status glyphs when available and works with Accessibility alone.
 
 The Ice Bar displays captured status-item glyphs. Screen Recording is required
 for those images. Opening the bar starts a refresh, and the existing three-second

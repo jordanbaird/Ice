@@ -168,7 +168,8 @@ enum MacOS27MenuBarItemProvider {
 
     static func menuBarItems(
         on display: CGDirectDisplayID? = nil,
-        option _: MenuBarItem.ListOption
+        option _: MenuBarItem.ListOption,
+        applicationInventory: Bool = false
     ) -> [MenuBarItem] {
         operationLock.lock()
         defer { operationLock.unlock() }
@@ -182,7 +183,8 @@ enum MacOS27MenuBarItemProvider {
         return menuBarItems(
             from: NSWorkspace.shared.runningApplications,
             displayBounds: displayBounds,
-            includeSupplementaryMetadata: true
+            includeSupplementaryMetadata: true,
+            applicationInventory: applicationInventory
         )
     }
 
@@ -192,7 +194,8 @@ enum MacOS27MenuBarItemProvider {
     static func menuBarItems(
         sourcePIDs: Set<pid_t>,
         namespaces: Set<MenuBarItemTag.Namespace> = [],
-        captureDisplayID: CGDirectDisplayID? = nil
+        captureDisplayID: CGDirectDisplayID? = nil,
+        applicationInventory: Bool = false
     ) -> [MenuBarItem] {
         operationLock.lock()
         defer { operationLock.unlock() }
@@ -227,7 +230,8 @@ enum MacOS27MenuBarItemProvider {
             from: Array(applicationsByPID.values),
             displayBounds: nil,
             includeSupplementaryMetadata: false,
-            captureDisplayID: captureDisplayID
+            captureDisplayID: captureDisplayID,
+            applicationInventory: applicationInventory
         )
     }
 
@@ -289,9 +293,9 @@ enum MacOS27MenuBarItemProvider {
     /// Replaces each item's frame with the one MenuBarAgent drew it at, and
     /// marks the items it isn't drawing at all.
     private static func applyingAgentGeometry(
-        to items: [MenuBarItem], rawItems: [RawItem], captureDisplayID: CGDirectDisplayID? = nil
+        to items: [MenuBarItem], rawItems: [RawItem], captureDisplayID: CGDirectDisplayID? = nil,
+        geometry: AgentGeometry = agentGeometry()
     ) -> [MenuBarItem] {
-        let geometry = agentGeometry()
         guard !geometry.framesByOwner.isEmpty else { return captureDisplayID == nil ? items : [] }
         let display = captureDisplayID.map(CGDisplayBounds)
         let hosts = geometry.hostedItems.filter { host in
@@ -366,7 +370,8 @@ enum MacOS27MenuBarItemProvider {
         from runningApplications: [NSRunningApplication],
         displayBounds: CGRect?,
         includeSupplementaryMetadata: Bool,
-        captureDisplayID: CGDirectDisplayID? = nil
+        captureDisplayID: CGDirectDisplayID? = nil,
+        applicationInventory: Bool = false
     ) -> [MenuBarItem] {
         var rawItems = [RawItem]()
         let menuBarFrames = AXHelpers.performOnMain {
@@ -385,15 +390,50 @@ enum MacOS27MenuBarItemProvider {
                     from: runningApp,
                     displayBounds: displayBounds,
                     menuBarFrames: menuBarFrames,
-                    includeSupplementaryMetadata: includeSupplementaryMetadata
+                    includeSupplementaryMetadata: includeSupplementaryMetadata,
+                    includingOffscreenItems: applicationInventory && isExternalApp(runningApp)
                 ).items
             })
         }
 
-        let assembled = assemble(rawItems)
         return AXHelpers.performOnMain {
-            applyingAgentGeometry(to: assembled, rawItems: rawItems, captureDisplayID: captureDisplayID)
+            let geometry = agentGeometry()
+            if applicationInventory {
+                // Some owners temporarily publish no AXExtrasMenuBar at all
+                // while their real buttons are still hosted by MenuBarAgent.
+                // Recover only missing owners, never duplicate both AX trees.
+                let published = Set(rawItems.map(\.ownerPID))
+                for host in geometry.hostedItems where !published.contains(host.owner) {
+                    guard let app = NSRunningApplication(processIdentifier: host.owner),
+                          isExternalApp(app) else { continue }
+                    let identity = nonEmpty(AXHelpers.identifier(for: host.element)) ??
+                        runtimeIdentity(for: host.element, in: app)
+                    rawItems.append(RawItem(
+                        namespace: namespace(for: app), identityTitle: identity,
+                        displayTitle: app.localizedName ?? identity, bounds: host.frame,
+                        ownerPID: host.owner, accessibilityHelp: nil, accessibilityValue: nil,
+                        element: host.element
+                    ))
+                }
+            }
+            let items = assemble(rawItems, inventory: applicationInventory)
+            return applyingAgentGeometry(
+                to: items, rawItems: rawItems, captureDisplayID: captureDisplayID, geometry: geometry
+            )
         }
+    }
+
+    private static func isExternalApp(_ app: NSRunningApplication) -> Bool {
+        guard let bundle = app.bundleIdentifier else { return false }
+        return bundle != Constants.bundleIdentifier && !bundle.hasPrefix("com.apple.")
+    }
+
+    private static func runtimeIdentity(for element: UIElement, in app: NSRunningApplication) -> String {
+        runtimeIdentities.identity(
+            for: element.element, owner: runtimeOwner(app),
+            now: ProcessInfo.processInfo.systemUptime,
+            equals: { CFEqual($0, $1) }
+        )
     }
 
     /// A grace-period expiry is not enough to remove a retained tile: confirm
@@ -536,12 +576,7 @@ enum MacOS27MenuBarItemProvider {
                 runningApp.bundleIdentifier != Constants.bundleIdentifier,
                 runningApp.bundleIdentifier?.hasPrefix("com.apple.") != true
             {
-                runtimeIdentities.identity(
-                    for: child.element,
-                    owner: runtimeOwner(runningApp),
-                    now: ProcessInfo.processInfo.systemUptime,
-                    equals: { CFEqual($0, $1) }
-                )
+                runtimeIdentity(for: child, in: runningApp)
             } else {
                 identifier ?? accessibilityDescription ?? displayTitle
             }
@@ -573,7 +608,7 @@ enum MacOS27MenuBarItemProvider {
         let element: UIElement
     }
 
-    private static func assemble(_ rawItems: [RawItem]) -> [MenuBarItem] {
+    private static func assemble(_ rawItems: [RawItem], inventory: Bool = false) -> [MenuBarItem] {
         let sorted = rawItems.sorted { lhs, rhs in
             if lhs.bounds.minX == rhs.bounds.minX {
                 return lhs.bounds.minY < rhs.bounds.minY
@@ -609,6 +644,12 @@ enum MacOS27MenuBarItemProvider {
         }
         let contentItems = rawItems.filter { !isNativeOverflowControl($0) }
         func isDrawn(_ rawItem: RawItem) -> Bool {
+            // Inventory includes concealed AX elements. Only a matched
+            // native host can supply on-screen geometry for these items.
+            if inventory, case let .string(bundle) = rawItem.namespace,
+               bundle != Constants.bundleIdentifier, !bundle.hasPrefix("com.apple.") {
+                return false
+            }
             if overflowFrames.contains(where: { $0.intersects(rawItem.bounds) }) {
                 return false
             }
@@ -627,7 +668,7 @@ enum MacOS27MenuBarItemProvider {
             }
             if rawItem.identityTitle.hasPrefix(MacOS27RuntimeItemIdentity.prefix) {
                 guard
-                    !ambiguousRuntimeItems.contains(rawItem.identityTitle),
+                    inventory || !ambiguousRuntimeItems.contains(rawItem.identityTitle),
                     seenRuntimeItems.insert(rawItem.identityTitle).inserted
                 else {
                     return nil

@@ -513,7 +513,8 @@ final class MenuBarItemImageCache: ObservableObject {
                 appState.itemManager.itemCache.managedItems(for: section)
             }
             if controller.isLayoutEditing {
-                let result = await captureMacOS27Images(of: allItems, displayID: displayID)
+                let targets = controller.usesAppHiding ? allItems.filter(\.isOnScreen) : allItems
+                let result = await captureMacOS27Images(of: targets, displayID: displayID)
                 newImages = result.images
             } else if isIceBarCaptureActive() {
                 let sectionItems = appState.menuBarManager.iceBarPanel.currentSection.map {

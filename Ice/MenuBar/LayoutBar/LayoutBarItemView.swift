@@ -147,11 +147,11 @@ final class LayoutBarItemView: NSView {
         unregisterDraggedTypes()
 
         self.toolTip = item.displayName
-        self.isEnabled = item.isMovable
+        self.isEnabled = canMove(item)
         setAccessibilityElement(true)
         setAccessibilityLabel(item.displayName)
-        setAccessibilityHelp("Drag to reorder this menu bar item")
-        setAccessibilityCustomActions([
+        setAccessibilityHelp(isEnabled ? "Drag to reorder this menu bar item" : "Managed by macOS")
+        setAccessibilityCustomActions(isEnabled ? [
             NSAccessibilityCustomAction(
                 name: "Move Left"
             ) { [weak self] in
@@ -172,7 +172,7 @@ final class LayoutBarItemView: NSView {
             ) { [weak self] in
                 self?.move(toSection: .visible) ?? false
             },
-        ])
+        ] : [])
 
         configureCancellables()
     }
@@ -189,7 +189,16 @@ final class LayoutBarItemView: NSView {
             appState.imageCache.$images
                 .sink { [weak self] images in
                     guard let self else { return }
-                    self.cachedImage = images[item.tag]
+                    if #available(macOS 27.0, *), let appState = self.appState,
+                       appState.settings.advanced.hideAppsWithoutOverflow, images[item.tag] == nil,
+                       ScreenCapture.cachedCheckPermissions(), MacOS27SavedItemImages.allowsPhoto(item) {
+                        // Hidden apps stay concealed during Layout. Reuse a
+                        // validated Ice Bar capture without causing a reveal.
+                        let key = MacOS27SavedItemImages.key(for: item, among: appState.itemManager.itemCache.managedItems)
+                        self.cachedImage = MacOS27SavedItemImages.image(forKey: key)
+                    } else {
+                        self.cachedImage = images[item.tag]
+                    }
                 }
                 .store(in: &c)
         }
@@ -205,10 +214,17 @@ final class LayoutBarItemView: NSView {
         self.item = item
         toolTip = item.displayName
         setAccessibilityLabel(item.displayName)
-        isEnabled = item.isMovable
+        isEnabled = canMove(item)
         if cachedImage == nil {
             setFrameSize(Self.fallbackSize(for: item))
         }
+    }
+
+    private func canMove(_ item: MenuBarItem) -> Bool {
+        if #available(macOS 27.0, *), let appState, appState.settings.advanced.hideAppsWithoutOverflow {
+            return item.isMovable && appState.menuBarManager.macOS27Controller.applicationBundleIdentifier(for: item) != nil
+        }
+        return item.isMovable
     }
 
     private static func fallbackSize(for item: MenuBarItem) -> CGSize {

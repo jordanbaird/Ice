@@ -99,6 +99,7 @@ final class MenuBarManager: ObservableObject {
     /// Performs the initial setup of the menu bar manager.
     func performSetup(with appState: AppState) {
         self.appState = appState
+        macOS27Controller.usesAppHiding = appState.settings.advanced.hideAppsWithoutOverflow
         appHiding.onFailure = { [weak self] message in
             self?.experimentalHidingError = message
             self?.appState?.settings.advanced.hideAppsWithoutOverflow = false
@@ -162,21 +163,22 @@ final class MenuBarManager: ObservableObject {
             glyphPhotoPassTask?.cancel()
             nativeHiding.setHidden(false, section: .hidden, anchorPosition: controlPosition, screen: screen)
             nativeHiding.setHidden(false, section: .alwaysHidden, anchorPosition: alwaysAnchor, screen: screen)
-            if macOS27Controller.isLayoutEditing {
-                appHiding.release()
-                macOS27Controller.isConcealingItems = false
-            } else {
-                let concealed = (hideHidden ? cache[.hidden] : []) +
-                    (section(withName: .alwaysHidden)?.isEnabled == true &&
-                     section(withName: .alwaysHidden)?.isHidden == true ? cache[.alwaysHidden] : [])
-                let concealedBundles = Set(concealed.compactMap(macOS27Controller.applicationBundleIdentifier))
-                let hiddenBundles = concealedBundles.subtracting(imageCaptureBundle.map { [$0] } ?? [])
-                let knownBundles = Set(macOS27Controller.knownItemsForReordering()
-                    .compactMap { $0.sourceApplication?.bundleIdentifier ?? $0.owningApplication?.bundleIdentifier })
-                appHiding.hideApplications(hiddenBundles, knownBundles: knownBundles)
-                // Keep concealed snapshots and assignments during photo reflow.
-                macOS27Controller.isConcealingItems = !concealedBundles.isEmpty
+            // Take the launch inventory before the first assertion. Afterwards
+            // use the saved assignments even if AX temporarily drops an owner.
+            // Layout edits are local and need no physical reveal or drag.
+            guard cache.displayID != nil || !cache.managedItems.isEmpty else { return }
+            var concealed = hideHidden ? macOS27Controller.assignedBundles(in: .hidden) : []
+            if section(withName: .alwaysHidden)?.isEnabled == true,
+               section(withName: .alwaysHidden)?.isHidden == true {
+                concealed.formUnion(macOS27Controller.assignedBundles(in: .alwaysHidden))
             }
+            let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+            concealed.formIntersection(running)
+            macOS27Controller.isConcealingItems = !concealed.isEmpty
+            if let imageCaptureBundle, !macOS27Controller.isLayoutEditing {
+                concealed.remove(imageCaptureBundle)
+            }
+            appHiding.hideApplications(concealed, running: running)
             return
         }
         appHiding.release()
@@ -534,7 +536,9 @@ final class MenuBarManager: ObservableObject {
         lastUserToggleTimestamp = .now
         needsUserActionToAlignBoundary = false
         guard macOS27Controller.isLayoutEditing else { return }
-        for section in sections { section.controlItem.state = .showSection }
+        if !macOS27Controller.usesAppHiding {
+            for section in sections { section.controlItem.state = .showSection }
+        }
         macOS27Controller.endLayoutEditing()
     }
 

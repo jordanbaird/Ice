@@ -46,13 +46,12 @@ final class MacOS27AppHiding {
         requestedBundles = nil
     }
 
-    func hideApplications(_ hidden: Set<String>, knownBundles: Set<String>) {
+    func hideApplications(_ hidden: Set<String>, running: Set<String>) {
         guard !hidden.isEmpty else {
             release()
             return
         }
-        let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-        let allowed = running.union(knownBundles).subtracting(hidden).union([Constants.bundleIdentifier])
+        let allowed = running.subtracting(hidden).union([Constants.bundleIdentifier])
         guard requestedBundles != allowed else { return }
         guard Self.isAvailable,
               let configurationClass = NSClassFromString("MBAssessmentModeConfiguration") as? NSObject.Type,

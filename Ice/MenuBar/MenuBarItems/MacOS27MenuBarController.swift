@@ -22,6 +22,7 @@ final class MacOS27MenuBarController {
     private static let applicationSectionsKey = "MacOS27AppHiding.sections"
     private static let applicationOrderKey = "MacOS27AppHiding.order"
     private var applicationSections = [String: MenuBarSection.Name]()
+    private var hostedButtons = MacOS27HostedButtons<MenuBarItemTag>()
     private var applicationLayout = MacOS27ApplicationLayout(
         order: UserDefaults.standard.stringArray(forKey: MacOS27MenuBarController.applicationOrderKey) ?? []
     )
@@ -84,6 +85,7 @@ final class MacOS27MenuBarController {
             // items after an interval in the other visibility mode.
             snapshots.removeAll()
             knownBundleIdentifiers.removeAll()
+            hostedButtons = MacOS27HostedButtons()
             missingItemGrace = MacOS27MissingItemGrace()
         }
     }
@@ -422,7 +424,33 @@ final class MacOS27MenuBarController {
     /// Use the same units for rendering, section counts and keyboard moves.
     func layoutTiles(_ items: [MenuBarItem]) -> [MenuBarItem] {
         guard usesAppHiding else { return items }
-        return MacOS27ApplicationLayout.tiles(items, group: applicationGroup, isDrawn: { $0.isOnScreen })
+        let preferred = iceBarItems(items) { item in
+            if item.isOnScreen { return 2 }
+            if #available(macOS 27.0, *), ScreenCapture.cachedCheckPermissions(),
+               MacOS27SavedItemImages.allowsPhoto(item) {
+                let key = MacOS27SavedItemImages.key(for: item, among: items)
+                if MacOS27SavedItemImages.image(forKey: key) != nil { return 1 }
+            }
+            return 0
+        }
+        return MacOS27ApplicationLayout.tiles(preferred, group: applicationGroup, isDrawn: { $0.isOnScreen })
+    }
+
+    private func hostedOwner(_ item: MenuBarItem) -> String {
+        "\(applicationGroup(for: item)):\(item.sourcePID ?? item.ownerPID)"
+    }
+
+    func iceBarItems(_ items: [MenuBarItem], score: (MenuBarItem) -> Int) -> [MenuBarItem] {
+        guard usesAppHiding else { return items }
+        let groups = Dictionary(grouping: items, by: applicationGroup)
+        var seen = Set<String>()
+        var result = [MenuBarItem]()
+        for item in items {
+            let key = applicationGroup(for: item)
+            guard seen.insert(key).inserted, let group = groups[key] else { continue }
+            result += hostedButtons.buttons(group, for: hostedOwner(item), identity: { $0.tag }, score: score)
+        }
+        return result
     }
 
     /// Keep the editor and Ice Bar on the same inventory. An empty AX read
@@ -445,6 +473,8 @@ final class MacOS27MenuBarController {
                 return self.applicationBundleIdentifier(for: item) != nil || self.isLayoutEditing
             }
         )
+        hostedButtons.retain(Set(lastManagedItems.map(hostedOwner)))
+        observeHostedButtons(in: liveItems, on: displayID ?? CGMainDisplayID())
         for item in lastManagedItems {
             guard let bundle = applicationBundleIdentifier(for: item),
                   applicationSections[bundle] == nil else { continue }
@@ -454,6 +484,16 @@ final class MacOS27MenuBarController {
         }
         persistApplicationSections()
         return applicationCache(displayID: displayID)
+    }
+
+    func observeHostedButtons(in items: [MenuBarItem], on displayID: CGDirectDisplayID) {
+        guard usesAppHiding else { return }
+        let display = CGDisplayBounds(displayID)
+        let drawn = items.filter { $0.isOnScreen && display.contains($0.bounds.center) }
+        for (owner, group) in Dictionary(grouping: drawn, by: hostedOwner) {
+            let ordered = group.sorted { $0.bounds.minX < $1.bounds.minX }
+            hostedButtons.observe(ordered.map { ($0.tag, $0.bounds.midX) }, for: owner)
+        }
     }
 
     private func applicationCache(displayID: CGDirectDisplayID?) -> MenuBarItemManager.ItemCache {

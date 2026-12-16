@@ -299,6 +299,9 @@ final class MenuBarItemImageCache: ObservableObject {
                     return after.ownerPID == item.ownerPID && after.bounds == item.bounds
                 }
                 previous = afterCapture
+                if presentationGeneration != nil, stable.count > 1 {
+                    await recordHostedButtons(stable, on: displayID, generation: presentationGeneration)
+                }
                 appendMacOS27Crops(for: stable, from: capture, into: &result)
                 if result.images.count == capturable.count { break }
             }
@@ -309,6 +312,12 @@ final class MenuBarItemImageCache: ObservableObject {
         result.excluded = capturable.filter { result.images[$0.tag] == nil }
         logger.debug("macOS 27 thumbnails: \(result.images.count, privacy: .public) exact, \(result.excluded.count, privacy: .public) excluded")
         return result
+    }
+
+    @MainActor
+    private func recordHostedButtons(_ items: [MenuBarItem], on display: CGDirectDisplayID, generation: UInt?) {
+        guard isIceBarCaptureActive(generation: generation) else { return }
+        appState?.menuBarManager.macOS27Controller.observeHostedButtons(in: items, on: display)
     }
 
     @MainActor

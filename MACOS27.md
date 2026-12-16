@@ -156,7 +156,10 @@ Visible items can still overflow when they exceed the available menu bar space.
 In this mode, Layout keeps the current visibility in effect. Each app has
 one draggable tile even when macOS publishes multiple presentations of the
 same button. Dragging an application moves all of its icons together and
-immediately updates visibility. Ice Bar retains individual status buttons.
+immediately updates visibility. Ice Bar prefers a live glyph over a saved
+one or a text fallback. It shows separate buttons for an app once Ice sees
+them together in distinct native positions on the same display. Until then
+ambiguous records for a concealed app share a single button.
 Ice saves the section and position by bundle identifier. The order applies to
 Layout and the Ice Bar. macOS controls the physical menu bar order and system
 items. New apps without a previous assignment start in Visible.

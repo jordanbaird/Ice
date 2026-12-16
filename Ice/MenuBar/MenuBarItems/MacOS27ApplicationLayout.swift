@@ -79,3 +79,34 @@ struct MacOS27ApplicationLayout {
         }
     }
 }
+
+/// AX can publish two unrelated-looking identities for one button, including
+/// after concealment. Only distinct native positions observed together on
+/// one display establish that an app needs more than one Ice Bar button.
+struct MacOS27HostedButtons<ID: Hashable> {
+    private var siblings = [String: [ID]]()
+
+    mutating func observe<Slot: Hashable>(_ slots: [(ID, Slot)], for owner: String) {
+        var seen = Set<Slot>()
+        let ids = slots.compactMap { seen.insert($0.1).inserted ? $0.0 : nil }
+        // A hidden owner has no host. Keep the last positive observation.
+        guard !ids.isEmpty else { return }
+        siblings[owner] = ids.count > 1 ? ids : nil
+    }
+
+    mutating func retain(_ owners: Set<String>) {
+        siblings = siblings.filter { owners.contains($0.key) }
+    }
+
+    func buttons<Item>(
+        _ items: [Item], for owner: String, identity: (Item) -> ID, score: (Item) -> Int
+    ) -> [Item] {
+        guard items.count > 1 else { return items }
+        if let ids = siblings[owner] {
+            let matched = ids.compactMap { id in items.first { identity($0) == id } }
+            if matched.count > 1 { return matched }
+        }
+        // Prefer a live glyph, then a saved one, over a text-only mirror.
+        return items.max { score($0) < score($1) }.map { [$0] } ?? []
+    }
+}

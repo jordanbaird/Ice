@@ -334,7 +334,16 @@ private struct IceBarContentView: View {
     let section: MenuBarSection.Name
 
     private var items: [MenuBarItem] {
-        itemManager.itemCache.managedItems(for: section)
+        let items = itemManager.itemCache.managedItems(for: section)
+        guard #available(macOS 27.0, *), menuBarManager.macOS27Controller.usesAppHiding else { return items }
+        return menuBarManager.macOS27Controller.iceBarItems(items) { item in
+            if imageCache.images[item.tag] != nil { return 3 }
+            if MacOS27SavedItemImages.allowsPhoto(item) {
+                let key = MacOS27SavedItemImages.key(for: item, among: itemManager.itemCache.managedItems)
+                if MacOS27SavedItemImages.image(forKey: key) != nil { return 2 }
+            }
+            return item.isOnScreen ? 1 : 0
+        }
     }
 
     private var configuration: MenuBarAppearanceConfigurationV2 {

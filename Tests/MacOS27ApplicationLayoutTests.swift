@@ -48,6 +48,27 @@ enum MacOS27ApplicationLayoutTests {
               "show one draggable app and keep each system item separate")
         check(tiles([chat, sync, wifi]) == tiles([chat, mirror, sync, wifi], drawn: ["messages"]),
               "a host appearing after a drop does not change the next drag target")
+        var buttons = MacOS27HostedButtons<String>()
+        func popup(_ source: [String], scores: [String: Int] = [:]) -> [String] {
+            buttons.buttons(source, for: "app:1", identity: { $0 }, score: { scores[$0, default: 0] })
+        }
+        check(popup(["label", "saved"], scores: ["saved": 2]) == ["saved"],
+              "a saved image replaces the duplicate text action for a hidden app")
+        check(popup(["saved", "live"], scores: ["saved": 2, "live": 3]) == ["live"],
+              "a live capture supersedes its cached mirror")
+        check(popup(["a", "b"]) == ["a"], "ambiguous offscreen records start with a single stable target")
+        buttons.observe([("a", 30), ("b", 30)], for: "app:1")
+        check(popup(["a", "b"]).count == 1, "two AX variants of the same native frame are one button")
+        buttons.observe([("a", 30), ("b", 65)], for: "app:1")
+        check(popup(["b", "extra", "a"]) == ["a", "b"],
+              "distinct native slots keep both actions in native order without a third mirror")
+        buttons.observe([] as [(String, Int)], for: "app:1")
+        check(popup(["a", "b"]) == ["a", "b"], "hiding keeps independently observed siblings")
+        buttons.retain(["app:2"])
+        check(popup(["a", "b"]).count == 1, "a relaunched owner cannot inherit evidence from a previous PID")
+        buttons.observe([("a", 30), ("b", 65)], for: "app:1")
+        buttons.observe([("a", 40)], for: "app:1")
+        check(popup(["a", "b"]) == ["a"], "a single native slot replaces a stale second button")
         check(refresh(initial) == tags, "seed order from the initial inventory")
         check(refresh([wifi, left, right]) == tags, "partial Layout reads keep running apps in place")
         check(refresh([wifi]) == tags, "a second omission does not retire hidden apps")

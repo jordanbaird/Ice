@@ -87,8 +87,9 @@ enum ScreenCapture {
     /// The deprecated CGWindowList API is tried first, since it is the only API
     /// that can capture offscreen menu bar items. Starting with macOS 26.5 that
     /// API no longer returns images, so ScreenCaptureKit is used as a fallback.
-    /// ScreenCaptureKit can only capture windows that are on screen; offscreen
-    /// windows are simply left out of the result.
+    /// The fallback is skipped on the main thread, where waiting for it would
+    /// freeze the UI, and when any requested window is offscreen, since
+    /// ScreenCaptureKit can't capture it.
     ///
     /// - Parameters:
     ///   - windowIDs: The identifiers of the windows to capture.
@@ -114,6 +115,11 @@ enum ScreenCapture {
         // Skipping the fallback there also avoids macOS 15's recurring screen
         // recording prompt.
         guard #available(macOS 26.0, *) else {
+            return nil
+        }
+        let isMainThread = Thread.isMainThread
+        let windowsOnScreen = isMainThread ? [] : windowIDs.map { Bridging.isWindowOnScreen($0) }
+        guard ScreenCaptureGeometry.shouldTryScreenCaptureKit(isMainThread: isMainThread, windowsOnScreen: windowsOnScreen) else {
             return nil
         }
         return SCKCapture.captureWindows(with: windowIDs, screenBounds: screenBounds, option: option)
@@ -224,11 +230,12 @@ private enum SCKCapture {
     private static func runBlocking<T: Sendable>(_ operation: @escaping @Sendable () async -> T?) -> T? {
         let semaphore = DispatchSemaphore(value: 0)
         let box = ResultBox<T>()
-        Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) {
             box.value = await operation()
             semaphore.signal()
         }
         guard semaphore.wait(timeout: .now() + timeout) == .success else {
+            task.cancel()
             return nil
         }
         return box.value

@@ -32,4 +32,19 @@ enum ScreenCaptureGeometry {
         }
         return rect.offsetBy(dx: -displayFrame.minX, dy: -displayFrame.minY)
     }
+
+    /// Returns a Boolean value that indicates whether to try a ScreenCaptureKit
+    /// capture after the CGWindowList API returned no image.
+    ///
+    /// The capture waits for ScreenCaptureKit, so it must not run on the main
+    /// thread, where the wait would freeze the menu bar UI. ScreenCaptureKit
+    /// can't capture offscreen windows, such as hidden menu bar items, so a
+    /// request that includes one would only cost a query and a wait.
+    ///
+    /// - Parameters:
+    ///   - isMainThread: Whether the caller is on the main thread.
+    ///   - windowsOnScreen: Whether each requested window is on screen.
+    static func shouldTryScreenCaptureKit(isMainThread: Bool, windowsOnScreen: [Bool]) -> Bool {
+        !isMainThread && !windowsOnScreen.isEmpty && windowsOnScreen.allSatisfy { $0 }
+    }
 }

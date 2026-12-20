@@ -67,6 +67,23 @@ enum ScreenCaptureGeometryTests {
             "a region under one point wide gives no source rectangle"
         )
 
+        check(
+            !ScreenCaptureGeometry.shouldTryScreenCaptureKit(isMainThread: true, windowsOnScreen: [true]),
+            "the fallback never runs on the main thread, where its wait would freeze the UI"
+        )
+        check(
+            !ScreenCaptureGeometry.shouldTryScreenCaptureKit(isMainThread: false, windowsOnScreen: []),
+            "the fallback doesn't run without windows"
+        )
+        check(
+            !ScreenCaptureGeometry.shouldTryScreenCaptureKit(isMainThread: false, windowsOnScreen: [true, false]),
+            "the fallback doesn't run when a window is offscreen, since ScreenCaptureKit can't capture it"
+        )
+        check(
+            ScreenCaptureGeometry.shouldTryScreenCaptureKit(isMainThread: false, windowsOnScreen: [true, true]),
+            "the fallback runs off the main thread when every window is on screen"
+        )
+
         print("\(checks) checks passed")
     }
 }

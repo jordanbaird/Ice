@@ -15,6 +15,9 @@ final class AdvancedSettings: ObservableObject {
     /// is enabled.
     @Published var enableAlwaysHiddenSection = false
 
+    /// Uses a private, per-application visibility assertion on macOS 27.
+    @Published var hideAppsWithoutOverflow = false
+
     /// A Boolean value that indicates whether to show all sections when
     /// the user is dragging items in the menu bar.
     @Published var showAllSectionsOnUserDrag = true
@@ -29,6 +32,22 @@ final class AdvancedSettings: ObservableObject {
     /// A Boolean value that indicates whether to show a context menu
     /// when the user right-clicks the menu bar.
     @Published var enableSecondaryContextMenu = true
+
+    /// The legacy empty-space menu relies on separate status-item windows.
+    /// macOS 27 hosts items in a composite window, so that hit test can mistake
+    /// another app's item for empty space. Keep the stored preference for older
+    /// macOS versions, but route Ice's menu through its own button on macOS 27.
+    var supportsSecondaryContextMenu: Bool {
+        if #available(macOS 27.0, *) {
+            false
+        } else {
+            true
+        }
+    }
+
+    var isSecondaryContextMenuEnabled: Bool {
+        supportsSecondaryContextMenu && enableSecondaryContextMenu
+    }
 
     /// The delay before showing on hover.
     @Published var showOnHoverDelay: TimeInterval = 0.2
@@ -52,6 +71,7 @@ final class AdvancedSettings: ObservableObject {
     /// Loads the model's initial state.
     private func loadInitialState() {
         Defaults.ifPresent(key: .enableAlwaysHiddenSection, assign: &enableAlwaysHiddenSection)
+        Defaults.ifPresent(key: .hideAppsWithoutOverflow, assign: &hideAppsWithoutOverflow)
         Defaults.ifPresent(key: .showAllSectionsOnUserDrag, assign: &showAllSectionsOnUserDrag)
         Defaults.ifPresent(key: .hideApplicationMenus, assign: &hideApplicationMenus)
         Defaults.ifPresent(key: .enableSecondaryContextMenu, assign: &enableSecondaryContextMenu)
@@ -68,6 +88,15 @@ final class AdvancedSettings: ObservableObject {
     /// Configures the internal observers for the model.
     private func configureCancellables() {
         var c = Set<AnyCancellable>()
+
+        $hideAppsWithoutOverflow
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] enabled in
+                Defaults.set(enabled, forKey: .hideAppsWithoutOverflow)
+                self?.appState?.menuBarManager.syncNativeVisibility()
+            }
+            .store(in: &c)
 
         $enableAlwaysHiddenSection
             .receive(on: DispatchQueue.main)

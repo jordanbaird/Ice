@@ -112,18 +112,24 @@ extension Bridging {
     // MARK: Public Display API
 
     /// Returns the identifier of the display with the active menu bar.
+    ///
+    /// If the system can't say which display that is, this returns the main
+    /// display, which holds the menu bar unless "Displays have separate Spaces"
+    /// is on. Returning nil instead left every menu bar item without an image
+    /// ("Unable to display menu bar items", #913, #916).
     static func getActiveMenuBarDisplayID() -> CGDirectDisplayID? {
-        guard let string = CGSCopyActiveMenuBarDisplayIdentifier(getMainConnection()) else {
-            logger.error("CGSCopyActiveMenuBarDisplayIdentifier returned nil")
-            return nil
+        if
+            let string = CGSCopyActiveMenuBarDisplayIdentifier(getMainConnection()),
+            let uuid = CFUUIDCreateFromString(nil, string.takeRetainedValue()),
+            let displayID = getActiveDisplayList().first(where: { getDisplayUUID(for: $0) == uuid })
+        {
+            return displayID
         }
-        guard let uuid = CFUUIDCreateFromString(nil, string.takeRetainedValue()) else {
-            logger.error("CFUUIDCreateFromString returned nil")
-            return nil
-        }
-        return getActiveDisplayList().first { displayID in
-            getDisplayUUID(for: displayID) == uuid
-        }
+        // CGSCopyActiveMenuBarDisplayIdentifier returns nil on macOS 26.4.1.
+        // Called every few seconds, so don't log above debug level.
+        let fallback = CGMainDisplayID()
+        logger.debug("Active menu bar display unknown, using main display \(fallback, privacy: .public)")
+        return fallback
     }
 }
 
@@ -204,7 +210,8 @@ extension Bridging {
     /// - Parameter spaceID: An identifier for a space.
     static func isSpaceFullscreen(_ spaceID: CGSSpaceID) -> Bool {
         let type = CGSSpaceGetType(getMainConnection(), spaceID)
-        return type == .fullscreen
+        // This C function returns the raw integer, not a Swift enum case tag.
+        return type == CGSSpaceType.fullscreen.rawValue
     }
 }
 

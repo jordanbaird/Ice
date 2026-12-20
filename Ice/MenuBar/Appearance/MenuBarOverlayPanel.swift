@@ -50,6 +50,11 @@ final class MenuBarOverlayPanel: NSPanel {
         func cancelTask(for flag: UpdateFlag) {
             tasks.removeValue(forKey: flag)?.cancel()
         }
+
+        func cancelAll() {
+            for task in tasks.values { task.cancel() }
+            tasks.removeAll()
+        }
     }
 
     /// Shared logger for overlay panels.
@@ -73,11 +78,39 @@ final class MenuBarOverlayPanel: NSPanel {
     /// The context that manages panel update tasks.
     private let updateTaskContext = UpdateTaskContext()
 
+    /// When the desktop wallpaper was last captured, in system uptime seconds (monotonic,
+    /// so a clock change can't stall the dedupe).
+    private var lastWallpaperCapture: TimeInterval?
+
+    /// The wallpaper fingerprint last seen by the change check.
+    private var lastDesktopImageSignature: String?
+
+    /// When the change check last saw the wallpaper fingerprint change, in system
+    /// uptime seconds.
+    private var lastSignatureChange: TimeInterval?
+
+    /// A wallpaper refresh that was skipped (e.g. the screen was locked) and should be
+    /// retried by the next change check.
+    private var wallpaperRefreshPending = false
+
+    /// Counts wallpaper refresh requests, so the dedupe can tell a new request from the
+    /// update-flag sink re-delivering one it has already handled.
+    private var wallpaperRequestCount = 0
+
+    /// The value of ``wallpaperRequestCount`` when the wallpaper was last captured.
+    private var capturedWallpaperRequestCount = 0
+
     /// The shared app state.
     private(set) weak var appState: AppState?
 
     /// The screen that owns the panel.
     let owningScreen: NSScreen
+
+    private var isOnFullscreenSpace: Bool {
+        // Resolve this display at the point of use. The app-wide active-space
+        // snapshot can still describe the previous space during a transition.
+        (SpaceInfo.currentSpace(for: owningScreen.displayID) ?? .activeSpace()).isFullscreen
+    }
 
     /// Creates an overlay panel with the given app state and owning screen.
     init(appState: AppState, owningScreen: NSScreen) {
@@ -107,12 +140,29 @@ final class MenuBarOverlayPanel: NSPanel {
     private func configureCancellables() {
         var c = Set<AnyCancellable>()
 
-        // Show the panel on the active space.
+        // Read this display's Space when native workspace state changes.
+        // No polling or input monitoring is needed for appearance updates.
         NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
-            .debounce(for: 0.1, scheduler: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.needsShow = true
+            .map { _ in () }
+            .merge(with: NSWorkspace.shared.publisher(for: \.frontmostApplication, options: [.new])
+                .map { _ in () })
+            .prepend(())
+            .receive(on: DispatchQueue.main)
+            .map { [displayID = owningScreen.displayID] _ in
+                SpaceInfo.currentSpace(for: displayID) ?? .activeSpace()
+            }
+            .removeDuplicates()
+            .sink { [weak self] space in
+                guard let self else { return }
+                if space.isFullscreen {
+                    needsShow = false
+                    updateTaskContext.cancelAll()
+                    updateFlags.removeAll()
+                    orderOut(nil)
+                } else {
+                    needsShow = true
+                }
             }
             .store(in: &c)
 
@@ -124,12 +174,14 @@ final class MenuBarOverlayPanel: NSPanel {
                 guard let self else {
                     return
                 }
+                // (#819): this used to re-capture every second for 5 seconds while
+                // the appearance switched. Two captures cover the switch: one early, one after
+                // it has settled.
                 updateTaskContext.setTask(for: .desktopWallpaper, timeout: .seconds(5)) {
-                    while true {
-                        try Task.checkCancellation()
-                        self.insertUpdateFlag(.desktopWallpaper)
-                        try await Task.sleep(for: .seconds(1))
-                    }
+                    try await Task.sleep(for: .milliseconds(500))
+                    self.insertUpdateFlag(.desktopWallpaper)
+                    try await Task.sleep(for: .seconds(2))
+                    self.insertUpdateFlag(.desktopWallpaper)
                 }
             }
             .store(in: &c)
@@ -159,12 +211,16 @@ final class MenuBarOverlayPanel: NSPanel {
                         if hasDoneInitialUpdate {
                             try await Task.sleep(for: .seconds(1))
                         } else {
-                            try await Task.sleep(for: .milliseconds(1))
+                            try await Task.sleep(for: .milliseconds(50))
                         }
                         continue
                     }
                     self.insertUpdateFlag(.applicationMenuFrame)
                     hasDoneInitialUpdate = true
+                    // Validation can reject an update in fullscreen or while
+                    // the menu bar is absent. Always yield even if the cached
+                    // frame remains different, rather than spinning on AX.
+                    try await Task.sleep(for: .milliseconds(100))
                 }
             }
             Task {
@@ -177,23 +233,76 @@ final class MenuBarOverlayPanel: NSPanel {
         .store(in: &c)
 
         // Special cases for when the user drags an app onto or clicks into another space.
-        Publishers.Merge(
-            publisher(for: \.isOnActiveSpace)
-                .receive(on: DispatchQueue.main)
-                .replace(with: ()),
-            EventMonitor.publish(events: .leftMouseUp, scope: .universal)
-                .filter { [weak self] _ in self?.isOnActiveSpace ?? false }
-                .replace(with: ())
-        )
+        var spaceChanges = publisher(for: \.isOnActiveSpace)
+            .receive(on: DispatchQueue.main)
+            .replace(with: ())
+            .eraseToAnyPublisher()
+        if #unavailable(macOS 27.0) {
+            spaceChanges = spaceChanges
+                .discardMerge(EventMonitor.publish(events: .leftMouseUp, scope: .universal)
+                    .filter { [weak self] _ in self?.isOnActiveSpace ?? false })
+                .eraseToAnyPublisher()
+        }
+        spaceChanges
         .debounce(for: 0.05, scheduler: DispatchQueue.main)
         .sink { [weak self] in
             self?.insertUpdateFlag(.applicationMenuFrame)
         }
         .store(in: &c)
 
-        // Continually update the desktop wallpaper. Ideally, we would set up an observer
-        // for a wallpaper change notification, but macOS doesn't post one anymore.
+        // Keep the desktop wallpaper current. macOS doesn't post a wallpaper change
+        // notification anymore. (#819): Ice used to re-capture the wallpaper
+        // every 5 seconds per display, which leaked WindowServer memory. Instead, check
+        // cheaply every 5 seconds whether the wallpaper image or its options changed, and
+        // re-capture only then. The 30-minute refresh catches dynamic (time-of-day) wallpapers,
+        // and system wallpapers whose URL is a fixed placeholder (DefaultDesktop.heic).
+        // Seed the signature so the first tick doesn't re-capture what show() just captured.
+        lastDesktopImageSignature = desktopImageSignature()
         Timer.publish(every: 5, on: .main, in: .default)
+            .autoconnect()
+            .sink { [weak self] _ in
+                guard let self else {
+                    return
+                }
+                let signature = desktopImageSignature()
+                if signature != lastDesktopImageSignature {
+                    lastDesktopImageSignature = signature
+                    insertUpdateFlag(.desktopWallpaper)
+                    // A wallpaper change cross-fades, so capture once more after it settles.
+                    // Skip the follow-up when the wallpaper is rotating quickly (e.g. a
+                    // picture folder set to change every 5 seconds).
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if lastSignatureChange.map({ now - $0 > 10 }) ?? true {
+                        Task { [weak self] in
+                            try? await Task.sleep(for: .seconds(2))
+                            self?.insertUpdateFlag(.desktopWallpaper)
+                        }
+                    }
+                    lastSignatureChange = now
+                } else if wallpaperRefreshPending {
+                    insertUpdateFlag(.desktopWallpaper)
+                }
+            }
+            .store(in: &c)
+
+        // Also refresh after the Mac wakes or the screen unlocks, when the wallpaper may
+        // have moved on. Updates are skipped while the screen is locked (there's no valid
+        // menu bar), so a refresh that came due then would otherwise be lost.
+        Publishers.Merge(
+            NSWorkspace.shared.notificationCenter
+                .publisher(for: NSWorkspace.didWakeNotification)
+                .replace(with: ()),
+            DistributedNotificationCenter.default()
+                .publisher(for: Notification.Name("com.apple.screenIsUnlocked"))
+                .replace(with: ())
+        )
+        .debounce(for: 1, scheduler: DispatchQueue.main)
+        .sink { [weak self] in
+            self?.insertUpdateFlag(.desktopWallpaper)
+        }
+        .store(in: &c)
+
+        Timer.publish(every: 1800, on: .main, in: .default)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.insertUpdateFlag(.desktopWallpaper)
@@ -232,6 +341,11 @@ final class MenuBarOverlayPanel: NSPanel {
                 let windows = WindowInfo.createWindows(option: .onScreen)
                 if validate(for: .updates, with: windows) {
                     performUpdates(for: flags, windows: windows, screen: owningScreen)
+                } else if flags.contains(.desktopWallpaper), !wallpaperRefreshPending {
+                    // retry on the next 5-second check instead of losing the refresh.
+                    // Retries while still invalid cost nothing: no capture happens.
+                    wallpaperRefreshPending = true
+                    MenuBarOverlayPanel.logger.debug("Wallpaper refresh deferred: overlay panel not valid for updates")
                 }
             }
             .store(in: &c)
@@ -249,6 +363,10 @@ final class MenuBarOverlayPanel: NSPanel {
 
     /// Inserts the given update flag into the panel's current list of update flags.
     private func insertUpdateFlag(_ flag: UpdateFlag) {
+        guard !isOnFullscreenSpace else { return }
+        if flag == .desktopWallpaper {
+            wallpaperRequestCount += 1
+        }
         updateFlags.insert(flag)
     }
 
@@ -267,11 +385,20 @@ final class MenuBarOverlayPanel: NSPanel {
             MenuBarOverlayPanel.logger.debug("Menu bar is hidden by system. \(actionMessage, privacy: .public)")
             return false
         }
-        guard !appState.activeSpace.isFullscreen else {
+        guard !isOnFullscreenSpace else {
             MenuBarOverlayPanel.logger.debug("Active space is fullscreen. \(actionMessage, privacy: .public)")
             return false
         }
-        guard appState.menuBarManager.hasValidMenuBar(in: windows, for: owningScreen.displayID) else {
+        let hasMenuBar: Bool
+        if #available(macOS 27.0, *) {
+            // Hosted macOS 27 bars can hit-test as AXWindow at their origin.
+            // The visible WindowServer menu-bar window is the geometry source;
+            // do not mistake a changed AX role for an absent native menu bar.
+            hasMenuBar = WindowInfo.menuBarWindow(from: windows, for: owningScreen.displayID) != nil
+        } else {
+            hasMenuBar = appState.menuBarManager.hasValidMenuBar(in: windows, for: owningScreen.displayID)
+        }
+        guard hasMenuBar else {
             MenuBarOverlayPanel.logger.debug("No valid menu bar found. \(actionMessage, privacy: .public)")
             return false
         }
@@ -292,16 +419,55 @@ final class MenuBarOverlayPanel: NSPanel {
     /// Stores the area of the desktop wallpaper that is under the menu bar
     /// of the given display.
     private func updateDesktopWallpaper(for display: CGDirectDisplayID, with windows: [WindowInfo]) {
+        // A panel replaced after a screen change may still receive a late update.
+        guard appState?.appearanceManager.overlayPanels.contains(self) == true else {
+            return
+        }
         guard
             let wallpaperWindow = WindowInfo.wallpaperWindow(from: windows, for: display),
             let menuBarWindow = WindowInfo.menuBarWindow(from: windows, for: display)
         else {
+            // No capture happened, so retry on the next 5-second check.
+            wallpaperRefreshPending = true
             return
         }
+        // (#819): each legacy capture leaks a little WindowServer memory, so
+        // collapse back-to-back requests. The update-flag sink can re-fire before its async
+        // clear runs (e.g. the 10-second menu-frame timer landing in the same pass), which
+        // would otherwise capture the wallpaper twice. A collapsed request that's newer than
+        // the last capture may be a real change (e.g. a quick second Space switch), so retry
+        // it on the next 5-second check.
+        let now = ProcessInfo.processInfo.systemUptime
+        if let lastWallpaperCapture, now - lastWallpaperCapture < 1 {
+            if wallpaperRequestCount != capturedWallpaperRequestCount {
+                wallpaperRefreshPending = true
+            }
+            return
+        }
+        lastWallpaperCapture = now
+        capturedWallpaperRequestCount = wallpaperRequestCount
+        wallpaperRefreshPending = false
+        // The capture below reflects the current wallpaper, so the change check mustn't
+        // capture it again (e.g. after a Space switch to a Space with another wallpaper).
+        lastDesktopImageSignature = desktopImageSignature()
+        // ScreenCaptureKit would avoid the leak, but every capture lights macOS's
+        // screen-recording indicator, so keep the legacy capture and call it rarely.
         let wallpaper = ScreenCapture.captureWindow(with: wallpaperWindow.windowID, screenBounds: menuBarWindow.bounds)
         if desktopWallpaper?.dataProvider?.data != wallpaper?.dataProvider?.data {
             desktopWallpaper = wallpaper
         }
+    }
+
+    /// A cheap fingerprint of the owning screen's wallpaper image and options, used to
+    /// detect a wallpaper change without capturing the screen.
+    private func desktopImageSignature() -> String {
+        let workspace = NSWorkspace.shared
+        let url = workspace.desktopImageURL(for: owningScreen)?.absoluteString ?? "-"
+        let options = (workspace.desktopImageOptions(for: owningScreen) ?? [:])
+            .map { "\($0.key.rawValue)=\($0.value)" }
+            .sorted()
+            .joined(separator: ",")
+        return "\(url)|\(options)"
     }
 
     /// Updates the panel to prepare for display.
@@ -325,26 +491,38 @@ final class MenuBarOverlayPanel: NSPanel {
             return
         }
 
-        guard let menuBarHeight = owningScreen.getMenuBarHeight() else {
+        let windows = WindowInfo.createWindows(option: .onScreen)
+        guard
+            validate(for: .showing, with: windows),
+            let menuBarWindow = WindowInfo.menuBarWindow(from: windows, for: owningScreen.displayID),
+            let newFrame = MenuBarOverlayGeometry.frame(
+                screen: owningScreen.frame,
+                menuBarHeight: menuBarWindow.bounds.height,
+                inset: appState.appearanceManager.menuBarInsetAmount
+            )
+        else {
+            updateTaskContext.cancelAll()
+            updateFlags.removeAll()
+            orderOut(nil)
             return
         }
-
-        let newFrame = CGRect(
-            x: owningScreen.frame.minX,
-            y: (owningScreen.frame.maxY - menuBarHeight) - 5,
-            width: owningScreen.frame.width,
-            height: menuBarHeight + 5
-        )
 
         alphaValue = 0
         setFrame(newFrame, display: false)
         orderFrontRegardless()
 
+        wallpaperRequestCount += 1
         updateFlags = [.applicationMenuFrame, .desktopWallpaper]
 
         if !appState.menuBarManager.isMenuBarHiddenBySystem {
-            animator().alphaValue = 1
+            alphaValue = 1
         }
+    }
+
+    override func close() {
+        updateTaskContext.cancelAll()
+        cancellables.removeAll()
+        super.close()
     }
 
     override func isAccessibilityElement() -> Bool {

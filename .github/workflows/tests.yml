@@ -1,0 +1,21 @@
+name: Tests
+on:
+  push:
+    branches: [ "main", "macos-26" ]
+    paths:
+      - ".github/workflows/tests.yml"
+      - "Tests/**"
+      - "**/*.swift"
+  pull_request:
+    paths:
+      - ".github/workflows/tests.yml"
+      - "Tests/**"
+      - "**/*.swift"
+jobs:
+  standalone-tests:
+    if: '!github.event.pull_request.merged'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run standalone tests
+        run: Tests/run-all.sh

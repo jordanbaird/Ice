@@ -34,6 +34,20 @@ final class GeneralSettings: ObservableObject {
     /// The location where the Ice Bar appears.
     @Published var iceBarLocation: IceBarLocation = .dynamic
 
+    /// The opacity of the Ice Bar's background. Items stay fully opaque.
+    @Published var iceBarBackgroundOpacity: Double = 1
+
+    /// How dark the Ice Bar's Liquid Glass background is, on macOS 26 and later.
+    @Published var iceBarGlassDarkness: Double = 0.6
+
+    /// Extra space between the items in the Ice Bar, in points.
+    @Published var iceBarItemSpacing: Double = 0
+
+    /// How see-through the Ice Bar's background is, on macOS 26 and later.
+    /// At 1 it is bare Liquid Glass; at 0 it is a solid bar in the shade that
+    /// ``iceBarGlassDarkness`` chooses.
+    @Published var iceBarBackgroundTransparency: Double = 0.4
+
     /// A Boolean value that indicates whether the hidden section
     /// should be shown when the mouse pointer clicks in an empty
     /// area of the menu bar.
@@ -91,6 +105,10 @@ final class GeneralSettings: ObservableObject {
         Defaults.ifPresent(key: .showOnHover, assign: &showOnHover)
         Defaults.ifPresent(key: .showOnScroll, assign: &showOnScroll)
         Defaults.ifPresent(key: .itemSpacingOffset, assign: &itemSpacingOffset)
+        Defaults.ifPresent(key: .iceBarBackgroundOpacity, assign: &iceBarBackgroundOpacity)
+        Defaults.ifPresent(key: .iceBarItemSpacing, assign: &iceBarItemSpacing)
+        Defaults.ifPresent(key: .iceBarGlassDarkness, assign: &iceBarGlassDarkness)
+        Defaults.ifPresent(key: .iceBarBackgroundTransparency, assign: &iceBarBackgroundTransparency)
         Defaults.ifPresent(key: .autoRehide, assign: &autoRehide)
         Defaults.ifPresent(key: .rehideInterval, assign: &rehideInterval)
 
@@ -164,6 +182,35 @@ final class GeneralSettings: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { location in
                 Defaults.set(location.rawValue, forKey: .iceBarLocation)
+            }
+            .store(in: &c)
+
+        $iceBarBackgroundOpacity
+            .receive(on: DispatchQueue.main)
+            .sink { opacity in
+                Defaults.set(opacity, forKey: .iceBarBackgroundOpacity)
+            }
+            .store(in: &c)
+
+        // Saving on every intermediate value of a drag is wasted work.
+        $iceBarItemSpacing
+            .throttle(for: 0.2, scheduler: DispatchQueue.main, latest: true)
+            .sink { spacing in
+                Defaults.set(spacing, forKey: .iceBarItemSpacing)
+            }
+            .store(in: &c)
+
+        $iceBarGlassDarkness
+            .throttle(for: 0.2, scheduler: DispatchQueue.main, latest: true)
+            .sink { darkness in
+                Defaults.set(darkness, forKey: .iceBarGlassDarkness)
+            }
+            .store(in: &c)
+
+        $iceBarBackgroundTransparency
+            .throttle(for: 0.2, scheduler: DispatchQueue.main, latest: true)
+            .sink { transparency in
+                Defaults.set(transparency, forKey: .iceBarBackgroundTransparency)
             }
             .store(in: &c)
 

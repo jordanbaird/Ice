@@ -132,7 +132,14 @@ after you rebuild.
 
 ## Unit tests
 
-The decision logic has standalone tests that build with `swiftc`:
+The decision logic has standalone tests that build with `swiftc`. Run them all
+with the Command Line Tools (no Xcode project or app launch needed):
+
+```sh
+Tests/run-all.sh
+```
+
+Or build one by hand:
 
 ```sh
 xcrun swiftc -O Ice/MenuBar/MenuBarItems/MacOS27NativeBoundary.swift \

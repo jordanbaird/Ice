@@ -252,27 +252,25 @@ private enum SCKCapture {
             return nil
         }
         let unionFrame = windows.reduce(CGRect.null) { $0.union($1.frame) }
-        var rect = screenBounds ?? unionFrame
-        if rect.isNull || rect.isEmpty {
-            rect = unionFrame
+        var target = screenBounds ?? unionFrame
+        if target.isNull || target.isEmpty {
+            target = unionFrame
         }
         guard
-            let display = content.displays.first(where: { $0.frame.intersects(rect) }),
-            let screen = NSScreen.screens.first(where: { $0.displayID == display.displayID })
+            let display = content.displays.first(where: { $0.frame.intersects(target) }),
+            let screen = NSScreen.screens.first(where: { $0.displayID == display.displayID }),
+            let rect = ScreenCaptureGeometry.sourceRect(
+                requested: screenBounds,
+                windowsUnion: unionFrame,
+                displayFrame: display.frame
+            )
         else {
-            return nil
-        }
-        rect = rect.intersection(display.frame)
-        guard !rect.isNull, rect.width >= 1, rect.height >= 1 else {
             return nil
         }
         let scale = option.contains(.nominalResolution) ? 1 : screen.backingScaleFactor
         let filter = SCContentFilter(display: display, including: windows)
         let configuration = SCStreamConfiguration()
-        // sourceRect is relative to the display's origin, not global screen
-        // coordinates. Without the offset, captures on a secondary display
-        // would read the wrong region.
-        configuration.sourceRect = rect.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+        configuration.sourceRect = rect
         configuration.width = Int((rect.width * scale).rounded())
         configuration.height = Int((rect.height * scale).rounded())
         configuration.showsCursor = false

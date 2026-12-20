@@ -116,7 +116,7 @@ enum AXHelpers {
     }
 
     static func parent(of element: UIElement) -> UIElement? {
-        queue.sync { try? element.attribute(.parent) }
+        performOnMain { try? element.attribute(.parent) }
     }
 
     /// Returns the menu bar AX element near the given display origin, by

@@ -139,6 +139,9 @@ with the Command Line Tools (no Xcode project or app launch needed):
 Tests/run-all.sh
 ```
 
+Before a release, also run the on-device checklist and the memory soak test in
+[TESTING.md](TESTING.md).
+
 Or build one by hand:
 
 ```sh

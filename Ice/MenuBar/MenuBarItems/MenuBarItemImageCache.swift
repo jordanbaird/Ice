@@ -5,6 +5,7 @@
 
 import Cocoa
 import Combine
+import UniformTypeIdentifiers
 
 /// Cache for menu bar item images.
 final class MenuBarItemImageCache: ObservableObject {
@@ -54,7 +55,12 @@ final class MenuBarItemImageCache: ObservableObject {
                 // Update when the average menu bar color or cached items change.
                 Publishers.Merge(
                     appState.menuBarManager.$averageColorInfo.removeDuplicates().mapToVoid(),
-                    appState.itemManager.$itemCache.removeDuplicates().mapToVoid()
+                    appState.itemManager.$itemCache
+                        .removeDuplicates()
+                        .handleEvents(receiveOutput: { [weak self] itemCache in
+                            self?.updateImages(for: itemCache)
+                        })
+                        .mapToVoid()
                 )
             )
             .throttle(for: 0.5, scheduler: DispatchQueue.main, latest: false)
@@ -79,22 +85,23 @@ final class MenuBarItemImageCache: ObservableObject {
         Logger.imageCache.debug("Skipping menu bar item image cache as \(reason)")
     }
 
-    /// Returns a Boolean value that indicates whether caching menu bar items failed for
-    /// the given section.
+    /// Returns the captured status image or a fallback for items macOS cannot capture.
     @MainActor
-    func cacheFailed(for section: MenuBarSection.Name) -> Bool {
-        guard ScreenCapture.cachedCheckPermissions() else {
+    func displayImage(for item: MenuBarItem, capture: CGImage?) -> NSImage {
+        if let capture, let screen {
+            let scale = screen.backingScaleFactor
+            return NSImage(cgImage: capture, size: CGSize(
+                width: CGFloat(capture.width) / scale,
+                height: CGFloat(capture.height) / scale
+            ))
+        }
+        let appIcon = item.info.namespace == .controlCenter ? nil : item.owningApplication?.icon
+        let icon = appIcon ?? NSWorkspace.shared.icon(for: .application)
+        let size = CGSize(width: 24, height: 18)
+        return NSImage(size: size, flipped: false) { bounds in
+            icon.draw(in: bounds.insetBy(dx: 3, dy: 0))
             return true
         }
-        let items = appState?.itemManager.itemCache[section] ?? []
-        guard !items.isEmpty else {
-            return false
-        }
-        let keys = Set(images.keys)
-        for item in items where keys.contains(item.info) {
-            return false
-        }
-        return true
     }
 
     /// Captures the images of the current menu bar items and returns a dictionary containing
@@ -112,81 +119,89 @@ final class MenuBarItemImageCache: ObservableObject {
         let option: CGWindowImageOption = [.boundsIgnoreFraming, .bestResolution]
         let defaultItemThickness = NSStatusBar.system.thickness * backingScaleFactor
 
-        var itemInfos = [CGWindowID: MenuBarItemInfo]()
-        var itemFrames = [CGWindowID: CGRect]()
+        var itemInfosDict = [CGWindowID: MenuBarItemInfo]()
+        var itemBoundsDict = [CGWindowID: CGRect]()
         var windowIDs = [CGWindowID]()
-        var frame = CGRect.null
+        var allBounds = CGRect.null
 
         for item in items {
             let windowID = item.windowID
             guard
-                // Use the most up-to-date window frame.
-                let itemFrame = Bridging.getWindowFrame(for: windowID),
-                itemFrame.minY == displayBounds.minY
+                // Use the most up-to-date window bounds.
+                let itemBounds = Bridging.getWindowFrame(for: windowID),
+                itemBounds.minY == displayBounds.minY
             else {
                 continue
             }
-            itemInfos[windowID] = item.info
-            itemFrames[windowID] = itemFrame
+            itemInfosDict[windowID] = item.info
+            itemBoundsDict[windowID] = itemBounds
             windowIDs.append(windowID)
-            frame = frame.union(itemFrame)
+            allBounds = allBounds.union(itemBounds)
         }
 
+        guard !windowIDs.isEmpty else {
+            return [:]
+        }
+
+        let composite: CGImage?
         if
-            let compositeImage = ScreenCapture.captureWindows(windowIDs, option: option),
-            CGFloat(compositeImage.width) == frame.width * backingScaleFactor
+            let captured = ScreenCapture.captureWindows(windowIDs, option: option),
+            CGFloat(captured.width) == allBounds.width * backingScaleFactor
         {
-            for windowID in windowIDs {
-                guard
-                    let itemInfo = itemInfos[windowID],
-                    let itemFrame = itemFrames[windowID]
-                else {
-                    continue
-                }
-
-                let frame = CGRect(
-                    x: (itemFrame.origin.x - frame.origin.x) * backingScaleFactor,
-                    y: (itemFrame.origin.y - frame.origin.y) * backingScaleFactor,
-                    width: itemFrame.width * backingScaleFactor,
-                    height: itemFrame.height * backingScaleFactor
-                )
-
-                guard let itemImage = compositeImage.cropping(to: frame) else {
-                    continue
-                }
-
-                images[itemInfo] = itemImage
-            }
+            composite = captured
         } else {
-            Logger.imageCache.warning("Composite image capture failed. Attempting to capturing items individually.")
+            composite = nil
+        }
 
-            for windowID in windowIDs {
-                guard
-                    let itemInfo = itemInfos[windowID],
-                    let itemFrame = itemFrames[windowID]
-                else {
-                    continue
-                }
+        for windowID in windowIDs {
+            guard let itemInfo = itemInfosDict[windowID], let itemBounds = itemBoundsDict[windowID] else {
+                continue
+            }
+            let compositeFrame = CGRect(
+                x: (itemBounds.minX - allBounds.minX) * backingScaleFactor,
+                y: (itemBounds.minY - allBounds.minY) * backingScaleFactor,
+                width: itemBounds.width * backingScaleFactor,
+                height: itemBounds.height * backingScaleFactor
+            )
+            if let image = composite?.cropping(to: compositeFrame), !image.isTransparent() {
+                images[itemInfo] = image
+                continue
+            }
 
-                let frame = CGRect(
-                    x: 0,
-                    y: ((itemFrame.height * backingScaleFactor) / 2) - (defaultItemThickness / 2),
-                    width: itemFrame.width * backingScaleFactor,
-                    height: defaultItemThickness
-                )
-
-                guard
-                    let itemImage = ScreenCapture.captureWindow(windowID, option: option),
-                    let croppedImage = itemImage.cropping(to: frame)
-                else {
-                    continue
-                }
-
-                images[itemInfo] = croppedImage
+            // A composite can contain valid images alongside fully transparent items.
+            // Retry those items individually, and keep any previous good image on failure.
+            let itemFrame = CGRect(
+                x: 0,
+                y: (compositeFrame.height - defaultItemThickness) / 2,
+                width: compositeFrame.width,
+                height: defaultItemThickness
+            )
+            if
+                let capture = ScreenCapture.captureWindow(windowID, option: option),
+                let image = capture.cropping(to: itemFrame),
+                !image.isTransparent()
+            {
+                images[itemInfo] = image
             }
         }
 
         return images
+    }
+
+    @MainActor
+    private func updateImages(
+        for itemCache: MenuBarItemManager.ItemCache,
+        adding newImages: [MenuBarItemInfo: CGImage] = [:]
+    ) {
+        let currentItemInfos = Set(itemCache.allItems.map(\.info))
+        var currentImages = images.filter { currentItemInfos.contains($0.key) }
+        // An item can disappear while its image is being captured.
+        let currentCaptures = newImages.filter { currentItemInfos.contains($0.key) }
+        guard currentImages.count != images.count || !currentCaptures.isEmpty else {
+            return
+        }
+        currentImages.merge(currentCaptures) { _, new in new }
+        images = currentImages
     }
 
     /// Updates the cache for the given sections, without checking whether caching is necessary.
@@ -213,11 +228,10 @@ final class MenuBarItemImageCache: ObservableObject {
         }
 
         await MainActor.run { [newImages] in
-            images.merge(newImages) { (_, new) in new }
+            self.screen = screen
+            self.menuBarHeight = screen.getMenuBarHeight()
+            updateImages(for: appState.itemManager.itemCache, adding: newImages)
         }
-
-        self.screen = screen
-        self.menuBarHeight = screen.getMenuBarHeight()
     }
 
     /// Updates the cache for the given sections, if necessary.

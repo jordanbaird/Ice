@@ -87,7 +87,12 @@ final class MenuBarItemImageCache: ObservableObject {
                 // Update when the average menu bar color or cached items change.
                 Publishers.Merge(
                     appState.menuBarManager.$averageColorInfo.removeDuplicates().replace(with: ()),
-                    appState.itemManager.$itemCache.removeDuplicates().replace(with: ())
+                    appState.itemManager.$itemCache
+                        .removeDuplicates()
+                        .handleEvents(receiveOutput: { [weak self] cache in
+                            self?.updateImages(for: cache)
+                        })
+                        .replace(with: ())
                 )
             )
             .throttle(for: 0.5, scheduler: DispatchQueue.main, latest: false)
@@ -229,6 +234,16 @@ final class MenuBarItemImageCache: ObservableObject {
 
     // MARK: Update Cache
 
+    @MainActor
+    private func updateImages(for cache: MenuBarItemManager.ItemCache, adding captures: [MenuBarItemTag: CapturedImage] = [:]) {
+        let liveTags = Set(cache.managedItems.map(\.tag))
+        var updated = images.filter { liveTags.contains($0.key) }
+        let currentCaptures = captures.filter { liveTags.contains($0.key) }
+        guard updated.count != images.count || !currentCaptures.isEmpty else { return }
+        updated.merge(currentCaptures) { _, new in new }
+        images = updated
+    }
+
     /// Updates the cache for the given sections, without checking whether
     /// caching is necessary.
     func updateCacheWithoutChecks(sections: [MenuBarSection.Name]) async {
@@ -265,7 +280,7 @@ final class MenuBarItemImageCache: ObservableObject {
         }
 
         await MainActor.run { [newImages] in
-            images.merge(newImages) { (_, new) in new }
+            updateImages(for: appState.itemManager.itemCache, adding: newImages)
         }
     }
 

@@ -34,18 +34,7 @@ final class LayoutBarItemView: NSView {
     /// The image displayed inside the view.
     private var image: NSImage? {
         didSet {
-            if
-                let image,
-                let screen = appState?.imageCache.screen
-            {
-                let size = CGSize(
-                    width: image.size.width / screen.backingScaleFactor,
-                    height: image.size.height / screen.backingScaleFactor
-                )
-                setFrameSize(size)
-            } else {
-                setFrameSize(.zero)
-            }
+            setFrameSize(image?.size ?? .zero)
             needsDisplay = true
         }
     }
@@ -91,14 +80,11 @@ final class LayoutBarItemView: NSView {
 
         if let appState {
             appState.imageCache.$images
-                .sink { [weak self] images in
-                    guard
-                        let self,
-                        let cgImage = images[item.info]
-                    else {
+                .sink { [weak self, weak imageCache = appState.imageCache] images in
+                    guard let self, let imageCache else {
                         return
                     }
-                    image = NSImage(cgImage: cgImage, size: CGSize(width: cgImage.width, height: cgImage.height))
+                    image = imageCache.displayImage(for: item, capture: images[item.info])
                 }
                 .store(in: &c)
         }

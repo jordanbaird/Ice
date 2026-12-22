@@ -50,6 +50,12 @@ final class HIDEventManager: ObservableObject {
         }
         switch event.type {
         case .leftMouseDown:
+            if event.modifierFlags.contains(.command),
+               isMouseInsideMenuBar(appState: appState, screen: screen),
+               let location = event.cgEvent?.location
+            {
+                appState.itemManager.beginSectionDrag(at: location)
+            }
             handleShowOnClick(appState: appState, screen: screen)
             handleSmartRehide(with: event, appState: appState, screen: screen)
         case .rightMouseDown:
@@ -68,6 +74,7 @@ final class HIDEventManager: ObservableObject {
         guard let self, isEnabled else {
             return event
         }
+        appState?.itemManager.endSectionDrag(didDrag: isDraggingMenuBarItem)
         handleMenuBarItemDragStop()
         return event
     }

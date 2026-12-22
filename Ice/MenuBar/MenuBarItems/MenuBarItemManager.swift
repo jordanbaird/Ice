@@ -23,6 +23,15 @@ final class MenuBarItemManager: ObservableObject {
     /// Actor for managing menu bar item cache operations.
     private let cacheActor = CacheActor()
 
+    private var rememberedSections = (Defaults.dictionary(forKey: .menuBarItemSections) as? [String: String] ?? [:])
+        .compactMapValues(MenuBarSection.Name.init(rawValue:))
+
+    // Restore a remembered section once per window lifetime.
+    private var checkedSectionWindows = [String: CGWindowID]()
+    private let sectionMoveSemaphore = AsyncSemaphore(value: 1)
+    private var draggedItem: (item: MenuBarItem, section: MenuBarSection.Name)?
+    private var isFinishingSectionDrag = false
+
     /// Contexts for temporarily shown menu bar items.
     private var temporarilyShownItemContexts = [TemporarilyShownItemContext]()
 
@@ -224,6 +233,14 @@ extension MenuBarItemManager {
             self.hidden = hidden
             self.alwaysHidden = items.removeFirst(matching: .alwaysHiddenControlItem)
         }
+
+        func destination(for section: MenuBarSection.Name) -> MoveDestination? {
+            switch section {
+            case .visible: .rightOfItem(hidden)
+            case .hidden: .leftOfItem(hidden)
+            case .alwaysHidden: alwaysHidden.map { .leftOfItem($0) }
+            }
+        }
     }
 
     /// Context maintained during a menu bar item cache operation.
@@ -345,7 +362,8 @@ extension MenuBarItemManager {
                 return
             }
 
-            guard !lastMoveOperationOccurred(within: .seconds(1)) else {
+            guard draggedItem == nil, !isFinishingSectionDrag,
+                  !lastMoveOperationOccurred(within: .seconds(1)) else {
                 logger.debug("Skipping menu bar item cache due to recent item movement")
                 return
             }
@@ -364,7 +382,16 @@ extension MenuBarItemManager {
             }
 
             await enforceControlItemOrder(controlItems: controlItems)
-            await uncheckedCacheItems(items: items, controlItems: controlItems, displayID: displayID)
+            let restored = await restoreRememberedSections(items: items, controlItems: controlItems)
+            guard !Task.isCancelled else { return }
+            if restored {
+                items = await MenuBarItem.getMenuBarItems(option: .activeSpace)
+                if let refreshedControls = ControlItemPair(items: &items) {
+                    await uncheckedCacheItems(items: items, controlItems: refreshedControls, displayID: displayID)
+                }
+            } else {
+                await uncheckedCacheItems(items: items, controlItems: controlItems, displayID: displayID)
+            }
         }
     }
 
@@ -378,6 +405,149 @@ extension MenuBarItemManager {
         let itemWindowIDs = Bridging.getMenuBarWindowList(option: [.itemsOnly, .activeSpace])
         if await cacheActor.cachedItemWindowIDs != itemWindowIDs {
             await cacheItemsRegardless(itemWindowIDs)
+        }
+    }
+}
+
+// MARK: - Remembered Sections
+
+extension MenuBarItemManager {
+    private func sectionPreferenceKey(for item: MenuBarItem) -> String? {
+        guard case .string = item.tag.namespace, item.isMovable, item.canBeHidden,
+              !item.isControlItem, !item.isSystemClone else {
+            return nil
+        }
+        return item.tag.description
+    }
+
+    private func storeRememberedSections() {
+        Defaults.set(rememberedSections.mapValues(\.rawValue), forKey: .menuBarItemSections)
+    }
+
+    private func rememberSection(of item: MenuBarItem, section: MenuBarSection.Name, among items: [MenuBarItem]) {
+        guard let key = sectionPreferenceKey(for: item),
+              items.lazy.filter({ self.sectionPreferenceKey(for: $0) == key }).prefix(2).count == 1 else {
+            return
+        }
+        rememberedSections[key] = section
+        checkedSectionWindows[key] = item.windowID
+        storeRememberedSections()
+    }
+
+    /// Restores saved placements for items with stable, unambiguous tags.
+    private func restoreRememberedSections(items: [MenuBarItem], controlItems: ControlItemPair) async -> Bool {
+        guard (try? await sectionMoveSemaphore.waitUnlessCancelled()) != nil else { return false }
+        defer { sectionMoveSemaphore.signal() }
+        let liveWindowIDs = Set(Bridging.getMenuBarWindowList(option: .itemsOnly))
+        checkedSectionWindows = checkedSectionWindows.filter { liveWindowIDs.contains($0.value) }
+
+        var context = CacheContext(controlItems: controlItems, displayID: nil)
+        let candidates = Dictionary(grouping: items.filter { sectionPreferenceKey(for: $0) != nil }) {
+            $0.tag.description
+        }
+        var savedNewSections = false
+        var attemptedMove = false
+        for (key, itemsWithKey) in candidates {
+            guard !Task.isCancelled, draggedItem == nil, !isFinishingSectionDrag else {
+                await cacheActor.clearCachedItemWindowIDs()
+                break
+            }
+            guard itemsWithKey.count == 1, let item = itemsWithKey.first,
+                  checkedSectionWindows[key] != item.windowID,
+                  !temporarilyShownItemContexts.contains(where: { $0.tag == item.tag }),
+                  let current = context.findSection(for: item) else {
+                continue
+            }
+            guard let saved = rememberedSections[key] else {
+                rememberedSections[key] = current
+                checkedSectionWindows[key] = item.windowID
+                savedNewSections = true
+                continue
+            }
+            if saved == current {
+                checkedSectionWindows[key] = item.windowID
+                continue
+            }
+            guard let destination = controlItems.destination(for: saved) else { continue }
+            guard appState?.menuBarManager.isMenuBarHiddenBySystemUserDefaults == false,
+                  hasUserPausedInput(for: .milliseconds(250)) else {
+                await cacheActor.clearCachedItemWindowIDs()
+                break
+            }
+            do {
+                attemptedMove = true
+                try await move(item: item, to: destination)
+                // A move can shift the dividers. Read their new bounds for the next item.
+                context = CacheContext(controlItems: controlItems, displayID: nil)
+                if context.findSection(for: item) == saved {
+                    checkedSectionWindows[key] = item.windowID
+                } else {
+                    await cacheActor.clearCachedItemWindowIDs()
+                }
+            } catch {
+                logger.warning("Could not restore \(item.logString, privacy: .public): \(error, privacy: .public)")
+                await cacheActor.clearCachedItemWindowIDs()
+            }
+        }
+        if savedNewSections {
+            storeRememberedSections()
+        }
+        return attemptedMove
+    }
+
+    /// Records a layout editor drop only after the item reaches its requested section.
+    func moveUserItem(_ item: MenuBarItem, to destination: MoveDestination, in section: MenuBarSection.Name) async throws {
+        try await sectionMoveSemaphore.waitUnlessCancelled()
+        defer { sectionMoveSemaphore.signal() }
+
+        let original = itemCache.address(for: item.tag)?.section
+        try await move(item: item, to: destination)
+        var items = await MenuBarItem.getMenuBarItems(option: .activeSpace)
+        guard let controls = ControlItemPair(items: &items) else { throw EventError.cannotComplete }
+        var context = CacheContext(controlItems: controls, displayID: nil)
+        guard let current = items.first(where: { $0.windowID == item.windowID }) else {
+            throw EventError.cannotComplete
+        }
+        if context.findSection(for: current) != section, original != section,
+           let divider = controls.destination(for: section), divider.targetItem.windowID != destination.targetItem.windowID
+        {
+            try await move(item: current, to: divider)
+            context = CacheContext(controlItems: controls, displayID: nil)
+        }
+        guard context.findSection(for: current) == section else {
+            throw EventError.cannotComplete
+        }
+        removeTemporarilyShownItemFromCache(with: item.tag)
+        rememberSection(of: current, section: section, among: items)
+        await cacheActor.clearCachedItemWindowIDs()
+    }
+
+    func beginSectionDrag(at point: CGPoint) {
+        guard let item = itemCache.managedItems.first(where: {
+            (Bridging.getWindowBounds(for: $0.windowID) ?? $0.bounds).contains(point)
+        }), let section = itemCache.address(for: item.tag)?.section else {
+            return
+        }
+        draggedItem = (item, section)
+    }
+
+    func endSectionDrag(didDrag: Bool) {
+        guard let drag = draggedItem else { return }
+        draggedItem = nil
+        guard didDrag else { return }
+        isFinishingSectionDrag = true
+        Task {
+            defer { isFinishingSectionDrag = false }
+            await eventSleep(for: .milliseconds(150))
+            var items = await MenuBarItem.getMenuBarItems(option: .activeSpace)
+            guard let controls = ControlItemPair(items: &items),
+                  let item = items.first(where: { $0.windowID == drag.item.windowID }) else { return }
+            var context = CacheContext(controlItems: controls, displayID: nil)
+            if let section = context.findSection(for: item), section != drag.section {
+                removeTemporarilyShownItemFromCache(with: item.tag)
+                rememberSection(of: item, section: section, among: items)
+            }
+            await cacheActor.clearCachedItemWindowIDs()
         }
     }
 }
